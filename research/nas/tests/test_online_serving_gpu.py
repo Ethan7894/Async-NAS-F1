@@ -48,7 +48,7 @@ def environment():
 
 
 @contextmanager
-def compile_options(out):
+def compile_options(out, all_ops_mode=None):
     module = importlib.import_module("mirage.mpk.persistent_kernel")
     original = module.get_compile_command
     def command(*args, **kwargs):
@@ -62,6 +62,8 @@ def compile_options(out):
             "-DNAS_MOE_SCHED_QUEUE_LEN=8192", "-DNAS_SELECTOR_FIFO=1",
             "-DNAS_FIFO_CACHE_OLDEST=1", "-DNAS_FIFO_SKIP_STATIC_CHECKS=1",
             "-DNAS_FIFO_HOT_RECORDS=1", "-DNAS_INVESTIGATE_COMPLETION_BUDGET=16"]
+        if all_ops_mode is not None:
+            cmd[1:1] = ["-DNAS_BATCH_ALL_OPS=1"]
         save(out / "compile_command_initial.json", cmd)
         return cmd
     module.get_compile_command = command
@@ -71,7 +73,7 @@ def compile_options(out):
         module.get_compile_command = original
 
 
-def build(torch, mi, out):
+def build(torch, mi, out, all_ops_mode=None):
     from mirage.engine.model_runner import ModelRunner, RunnerConfig
     settings = RunnerConfig(model="synthetic-online-protocol",
         max_num_batched_requests=SLOTS, max_num_batched_tokens=SLOTS * P,
@@ -136,6 +138,22 @@ def build(torch, mi, out):
     assert all(owners[e["src_data_id"]] == owners[e["dst_data_id"]]
                for e in graph["data_edges"])
     save(out / "native_graph.json", graph)
+    if all_ops_mode is not None:
+        # Concrete native IDs keep the ordinary gather/argmax outside bins.
+        # Both families are listed even when disabled, preserving stable IDs.
+        names = {node["outputs"][0]["base_ptr"]: node["resident_task_id"]
+                 for node in graph["all_data"]}
+        enabled = {"baseline": set(), "norm": {"norm"},
+                   "all": {"embedding", "norm"}}[all_ops_mode]
+        additions = [(names["embedded"], "embedding"),
+                     (names["normalized"], "norm")]
+        setting = ",".join(f"{family}:{kind}:-1:{int(kind in enabled)}"
+                           for family, kind in sorted(additions))
+        os.environ.update(MIRAGE_BATCH_FAMILIES=setting,
+                          MIRAGE_ROW_BATCH_ROWS="1", MIRAGE_ROW_TIMEOUT_US="0")
+        save(out / "families.json", dict(mode=all_ops_mode, setting=setting,
+             ordinary=["last_hidden", "predicted_tokens"],
+             expected_root="embedding; input IDs prepared before FIFO admission"))
     # Staging buffers are initially empty. Online admission populates them from
     # the pinned inbox after launch; this is not an offline preloaded request run.
     rows = MAX_REQUESTS * 64
@@ -144,7 +162,7 @@ def build(torch, mi, out):
     lengths = torch.zeros(MAX_REQUESTS, dtype=torch.int32, device="cuda")
     prompts = torch.zeros_like(lengths)
     history = torch.full((rows, 1), -1, dtype=torch.int64, device="cuda")
-    with compile_options(out):
+    with compile_options(out, all_ops_mode):
         pk.compile(context_io=(inputs, saved, ids, buffers["last_hidden"]),
             context_prefill=(prompts, lengths), context_chunk_size=P,
             context_autoregressive=(buffers["predicted_tokens"], history),
@@ -354,6 +372,8 @@ def main():
     parser.add_argument("--case-timeout", type=float, default=20)
     parser.add_argument("--watchdog-seconds", type=float, default=220)
     parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--all-ops-mode", choices=("baseline", "norm", "all"),
+                        help="Opt in to concrete embedding/norm bins for the existing protocol tests")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -385,7 +405,7 @@ def main():
             request_budget=MAX_REQUESTS, ring_capacity=2,
             mode="resident_data/scheduler_dispatch/online_pinned",
             reference="CPU PyTorch BF16 embedding/RMSNorm/GEMM/argmax; exact token outputs"))
-        pk, buffers, transition = build(torch, mi, args.output)
+        pk, buffers, transition = build(torch, mi, args.output, args.all_ops_mode)
         report.update(generated=True, compiled=True)
         save(args.output / "report.json", report)
         if not args.compile_only:

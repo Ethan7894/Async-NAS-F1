@@ -15,6 +15,10 @@ def main():
     parser.add_argument('--max-requests', type=int, default=64)
     parser.add_argument('--ring-capacity', type=int, default=8)
     parser.add_argument('--dense-batching', choices=['none', 'qkv', 'wo', 'both'], default='none')
+    parser.add_argument('--all-ops-mode', choices=['baseline', 'norm', 'topk', 'norm_topk', 'all'],
+                        help='Opt in to row/attention families; readout stays ordinary')
+    parser.add_argument('--row-batch-rows', type=int, default=1)
+    parser.add_argument('--row-timeout-us', type=int, default=0)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8000)
     parser.add_argument('--request-timeout', type=float, default=300)
@@ -30,7 +34,9 @@ def main():
     async def lifespan(app):
         runner = ResidentModelRunner(output=args.output, checkpoint=args.checkpoint,
             packed_weights=args.packed_weights, max_requests=args.max_requests,
-            ring_capacity=args.ring_capacity, dense_batching=args.dense_batching)
+            ring_capacity=args.ring_capacity, dense_batching=args.dense_batching,
+            all_ops_mode=args.all_ops_mode, row_batch_rows=args.row_batch_rows,
+            row_timeout_us=args.row_timeout_us)
         app.state.engine = LLMEngine(runner)
         app.state.request_timeout = args.request_timeout
         try:

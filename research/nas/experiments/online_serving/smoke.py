@@ -14,11 +14,17 @@ def main():
     parser.add_argument('--checkpoint', type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument('--packed-weights', type=Path, default=DEFAULT_PACKED)
     parser.add_argument('--dense-batching', choices=['none', 'qkv', 'wo', 'both'], default='none')
+    parser.add_argument('--all-ops-mode', choices=['baseline', 'norm', 'topk', 'norm_topk', 'all'],
+                        help='Opt in to row/attention families; readout stays ordinary')
+    parser.add_argument('--row-batch-rows', type=int, default=1)
+    parser.add_argument('--row-timeout-us', type=int, default=0)
     args = parser.parse_args()
     from mirage.engine.llm_engine import LLMEngine
     runner = ResidentModelRunner(output=args.output, checkpoint=args.checkpoint,
         packed_weights=args.packed_weights, max_requests=8, ring_capacity=2,
-        dense_batching=args.dense_batching)
+        dense_batching=args.dense_batching,
+            all_ops_mode=args.all_ops_mode, row_batch_rows=args.row_batch_rows,
+            row_timeout_us=args.row_timeout_us)
     engine = LLMEngine(runner)
     prompts = ['What is 2 plus 3? Answer briefly.', 'What is the capital of France?',
                'Name two fruits.', 'What comes after Monday?']

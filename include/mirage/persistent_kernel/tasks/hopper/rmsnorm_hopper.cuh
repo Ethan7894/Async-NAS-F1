@@ -16,11 +16,15 @@
 #include "../common/utils.cuh"
 namespace kernel {
 
-template <typename T, int BATCH_SIZE, int HIDDEN_DIM, int NUM_THREADS = 256>
+template <typename T, int BATCH_SIZE, int HIDDEN_DIM, int NUM_THREADS = 256,
+          bool INDEXED_ROWS = false>
 __device__ __forceinline__ void rms_norm_hopper_impl(void const *input_ptr,
                                                      void const *weight_ptr,
                                                      void *output_ptr,
-                                                     float eps) {
+                                                     float eps,
+                                                     uint32_t const *input_rows = nullptr,
+                                                     uint32_t const *output_rows = nullptr,
+                                                     int row_count = BATCH_SIZE) {
   // static_assert(BATCH_SIZE == 1);
   extern __shared__ char smem[];
   // The copy width is one thread's contiguous slice when the row splits
@@ -72,12 +76,17 @@ __device__ __forceinline__ void rms_norm_hopper_impl(void const *input_ptr,
   T *shared_output_buffer = (T *)(smem + SHARED_OUTPUT_BUFFER_OFFSET);
   float *reduce_smem = reinterpret_cast<float *>(smem + REDUCE_BUFFER_OFFSET);
 
-  for (int batch_idx = 0; batch_idx < BATCH_SIZE; batch_idx++) {
+  // Indexed batches retain the native sequential row loop and full-CTA
+  // reduction. Only row addresses change; all threads take the same barriers.
+  int const active_rows = INDEXED_ROWS ? row_count : BATCH_SIZE;
+  for (int batch_idx = 0; batch_idx < active_rows; batch_idx++) {
+    uint32_t const input_row = INDEXED_ROWS ? input_rows[batch_idx] : batch_idx;
+    uint32_t const output_row = INDEXED_ROWS ? output_rows[batch_idx] : batch_idx;
     // get the current batch input, weight, and output pointers
     T const *__restrict__ curr_d_input =
-        static_cast<T const *>(input_ptr) + batch_idx * HIDDEN_DIM;
+        static_cast<T const *>(input_ptr) + size_t(input_row) * HIDDEN_DIM;
     T *__restrict__ curr_d_output =
-        static_cast<T *>(output_ptr) + batch_idx * HIDDEN_DIM;
+        static_cast<T *>(output_ptr) + size_t(output_row) * HIDDEN_DIM;
     // Warm up input tiles for the first atoms
     {
       int const off = threadIdx.x * CHUNK_SIZE;

@@ -3,6 +3,9 @@
 // Explicitly experimental fixed-shape adapter, compiled only on request. The
 // ordinary resident paths below this include remain the default implementation.
 #include "fixed_moe_adapter.cuh"
+#if NAS_BATCH_ALL_OPS
+#include "fixed_row_adapter.cuh"
+#endif
 #ifdef NAS_COMPARE_TASK_TIMING
 #include "task_timing.cuh"
 #endif
@@ -46,9 +49,22 @@ __device__ __forceinline__ bool experimental_moe_item(TaskId item) {
   return (static_cast<uint32_t>(item) & EXPERIMENTAL_MOE_ITEM_TAG) != 0u;
 }
 
+// Attention keeps one immutable descriptor but runs one token/head per worker
+// item. Its member index occupies four otherwise-unused low-word tag bits.
+__device__ __forceinline__ bool experimental_moe_member_item(TaskId item) {
+  return (static_cast<uint32_t>(item) & EXPERIMENTAL_MOE_MEMBER_ITEM_TAG) != 0u;
+}
+__device__ __forceinline__ uint32_t experimental_moe_batch_index(TaskId item) {
+  return static_cast<uint32_t>(item) & EXPERIMENTAL_MOE_BATCH_INDEX_MASK;
+}
+__device__ __forceinline__ uint32_t experimental_moe_first_member(TaskId item) {
+  return experimental_moe_member_item(item)
+      ? (static_cast<uint32_t>(item) >> EXPERIMENTAL_MOE_MEMBER_SHIFT) & 15u : 0u;
+}
+
 __device__ __forceinline__ ExperimentalMoeBatch &experimental_moe_batch(
     ResidentRuntimeConfig const &config, TaskId item) {
-  uint32_t index = static_cast<uint32_t>(item) & ~EXPERIMENTAL_MOE_ITEM_TAG;
+  uint32_t index = experimental_moe_batch_index(item);
   require_request_slot_invariant(index < EXPERIMENTAL_MOE_POOL);
   ExperimentalMoeBatch &batch = config.experimental_moe->batches[index];
   require_request_slot_invariant(batch.live == 1u &&
@@ -61,21 +77,30 @@ __device__ __forceinline__ ExperimentalMoeBatch &experimental_moe_batch(
       batch.mask[0] == static_cast<int32_t>(batch.expert) &&
       batch.mask[op.num_experts] == static_cast<int32_t>(batch.expert_count));
   if (batch.expert_count == 2u)
-    require_request_slot_invariant(op.kind < EXPERIMENTAL_BATCH_QKV &&
+    require_request_slot_invariant(experimental_moe_is_expert_projection(op.kind) &&
         batch.mask[1] >= 0 && static_cast<uint32_t>(batch.mask[1]) < op.num_experts &&
         batch.mask[0] != batch.mask[1]);
   return batch;
 }
 
 // Optional branch records use the existing trace wire format. The extra word
-// packs member[0:7], remaining[8:15], op_id[16:23], expert[24:31]. Here member
-// is token*R+branch, so P=1 records are byte-for-byte compatible. Events are:
+// uses the legacy byte fields without NAS_BATCH_ALL_OPS. The all-family mode
+// uses version 2 below, with 11 bits for op_id. Member is token*storage_stride
+// + branch: expert rank for MoE, KV head for attention, zero for row operations.
+// Events are:
 // 80 ready, 81 dispatch, 82 computed, 83 acquired/countdown, 84 logical join,
-// 85 diagnostic hold begins, 86 diagnostic hold ends. Only event 83 counts a
+// 85 diagnostic hold begins, 86 diagnostic hold ends, 87 execution starts.
+// Only event 83 counts a
 // member: event 82 precedes completion publication and cannot release consumers.
 __device__ __forceinline__ uint32_t experimental_moe_branch_trace_extra(
     uint32_t member, uint32_t remaining, uint32_t op_id, uint32_t expert) {
+#if NAS_BATCH_ALL_OPS
+  // Version 2: member[0:4], remaining[5:10], op[11:21], expert[22:29].
+  // 48 layers have more than 256 families; never truncate their operation IDs.
+  return member | (remaining << 5) | (op_id << 11) | (expert << 22);
+#else
   return member | (remaining << 8) | (op_id << 16) | (expert << 24);
+#endif
 }
 
 __device__ __forceinline__ uint32_t experimental_moe_member_expert(
@@ -110,10 +135,10 @@ static_assert(NAS_MOE_DELAY_BRANCH_NS >= 0 && NAS_MOE_DELAY_BRANCH_NS <= 1000000
 static_assert(NAS_MOE_DELAY_SLOT >= 0 &&
               NAS_MOE_DELAY_SLOT < EXPERIMENTAL_MOE_STATE_SLOTS &&
               NAS_MOE_DELAY_TOKEN >= 0 && NAS_MOE_DELAY_TOKEN < EXPERIMENTAL_MOE_CHUNK_ROWS &&
-              NAS_MOE_DELAY_BRANCH >= 0 && NAS_MOE_DELAY_BRANCH < EXPERIMENTAL_MOE_TOP_K &&
+              NAS_MOE_DELAY_BRANCH >= 0 && NAS_MOE_DELAY_BRANCH < EXPERIMENTAL_MOE_MEMBER_BRANCHES &&
               NAS_MOE_DELAY_KIND >= 0 && NAS_MOE_DELAY_KIND < EXPERIMENTAL_BATCH_KINDS &&
               NAS_MOE_DELAY_EPOCH > 0 &&
-              (NAS_MOE_DELAY_KIND < EXPERIMENTAL_BATCH_QKV || NAS_MOE_DELAY_BRANCH == 0),
+              (NAS_MOE_DELAY_KIND < EXPERIMENTAL_BATCH_QKV || NAS_MOE_DELAY_KIND == EXPERIMENTAL_BATCH_ATTENTION || NAS_MOE_DELAY_BRANCH == 0),
               "The diagnostic member hold needs valid slot, token, branch, kind, and epoch");
 #endif
 
@@ -122,18 +147,18 @@ static_assert(NAS_MOE_DELAY_SLOT >= 0 &&
 // Other workers and the scheduler continue; no unbounded test-only wait exists.
 __device__ __forceinline__ void experimental_moe_delay_branch(
     ResidentRuntimeConfig const &config, ExperimentalMoeBatch const &batch,
-    int worker) {
+    int worker, uint32_t begin_member = 0u, uint32_t end_member = UINT32_MAX) {
 #if NAS_MOE_DELAY_BRANCH_NS > 0
   auto const &op = config.experimental_moe->operators[batch.op_id];
   if (op.kind != NAS_MOE_DELAY_KIND) return;
-  for (uint32_t m = 0; m < batch.count; ++m) {
+  for (uint32_t m = begin_member; m < batch.count && m < end_member; ++m) {
     auto const &member = batch.members[m];
     if (member.slot != NAS_MOE_DELAY_SLOT || member.token != NAS_MOE_DELAY_TOKEN ||
         member.branch != NAS_MOE_DELAY_BRANCH ||
         member.epoch != NAS_MOE_DELAY_EPOCH) continue;
 #ifdef NAS_MOE_BRANCH_TRACE
     uint32_t extra = experimental_moe_branch_trace_extra(
-        member.token * EXPERIMENTAL_MOE_TOP_K + member.branch,
+        member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch,
         request_slot_active_rows(config, member.slot) * op.num_branches,
         batch.op_id, experimental_moe_member_expert(batch, m));
     ETRACE(85, member.epoch, config.data_to_task_id[member.data_id],
@@ -169,6 +194,7 @@ __device__ __forceinline__ void experimental_moe_ready(
   if (op_id < 0 || !state.operators[op_id].enabled) {
     // Marked QKV/W_O nodes retain ordinary dense CUDA bodies. Disabling a bin
     // changes physical dispatch only; the native dependencies remain identical.
+    require_request_slot_invariant(worker_positions != nullptr);
     enqueue_worker_item(config, next_worker, &worker_positions[next_worker],
                         compute_task_id(epoch, task));
     next_worker = (next_worker + 1) % config.num_workers;
@@ -179,10 +205,11 @@ __device__ __forceinline__ void experimental_moe_ready(
   uint32_t const active_rows = request_slot_active_rows(config, slot);
   auto const &op = state.operators[op_id];
   require_request_slot_invariant(op.present && op.kind < EXPERIMENTAL_BATCH_KINDS &&
-      op.num_branches >= 1u && op.num_branches <= EXPERIMENTAL_MOE_TOP_K);
-  bool moe = op.kind < EXPERIMENTAL_BATCH_QKV;
+      op.num_branches >= 1u && op.num_branches <= EXPERIMENTAL_MOE_MEMBER_BRANCHES);
+  bool moe = experimental_moe_is_expert_projection(op.kind);
+  bool attention = op.kind == EXPERIMENTAL_BATCH_ATTENTION;
   require_request_slot_invariant(moe ? op.num_branches == EXPERIMENTAL_MOE_TOP_K
-                                     : op.num_branches == 1u);
+                                     : (attention || op.num_branches == 1u));
   // One unfinished batched logical operation owns this slot. active_data is an
   // optional guard; remaining_branches counts token/branch members and needs
   // no worker atomics. Dense contributes one member per active token; MoE
@@ -194,9 +221,9 @@ __device__ __forceinline__ void experimental_moe_ready(
   require_request_slot_invariant(epoch == cohort_epoch && cohort_epoch != 0u &&
       ready_count[op_id] < EXPERIMENTAL_MOE_STATE_SLOTS);
 #endif
-  uint32_t experts[EXPERIMENTAL_MOE_CHUNK_ROWS][EXPERIMENTAL_MOE_TOP_K];
+  uint32_t experts[EXPERIMENTAL_MOE_CHUNK_ROWS][EXPERIMENTAL_MOE_MEMBER_BRANCHES];
   for (uint32_t token = 0; token < EXPERIMENTAL_MOE_CHUNK_ROWS; ++token) {
-    for (uint32_t branch = 0; branch < EXPERIMENTAL_MOE_TOP_K; ++branch) {
+    for (uint32_t branch = 0; branch < EXPERIMENTAL_MOE_MEMBER_BRANCHES; ++branch) {
       experts[token][branch] = UINT32_MAX;
     }
     // Inactive capacity rows may retain old routing bytes. They must have no
@@ -224,7 +251,10 @@ __device__ __forceinline__ void experimental_moe_ready(
       // token identifies a prefill row or the sole active decode row, so the
       // selector and immutable descriptor need no separate prefill policy.
       require_request_slot_invariant(op.num_experts == 1u);
-      experts[token][0] = 0u;
+      // Attention puts all KV heads in this same expert-zero bin. Head is a
+      // member branch, never an expert key; row operations contribute one entry.
+      for (uint32_t branch = 0; branch < op.num_branches; ++branch)
+        experts[token][branch] = 0u;
     }
     for (uint32_t branch = 0; branch < op.num_branches; ++branch)
       require_request_slot_invariant(experts[token][branch] != UINT32_MAX);
@@ -247,13 +277,13 @@ __device__ __forceinline__ void experimental_moe_ready(
     for (uint32_t branch = 0; branch < op.num_branches; ++branch) {
       uint32_t expert = experts[token][branch];
       pending.experts[token][branch] = expert;
-      pending.pending_mask |= 1u << (token * EXPERIMENTAL_MOE_TOP_K + branch);
+      pending.pending_mask |= 1u << (token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch);
 #if NAS_SELECTOR_FIFO
       // ready_ns is monotonic on our one controller: append is O(1), with no
       // age sorting. One flat position can belong to only one pending bin.
       uint32_t key = uint32_t(op_id) * EXPERIMENTAL_MOE_EXPERTS + expert;
       uint32_t member = (slot * EXPERIMENTAL_MOE_CHUNK_ROWS + token) *
-                            EXPERIMENTAL_MOE_TOP_K + branch;
+                            EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch;
       require_request_slot_invariant(
           experimental_moe_fifo_append(state.fifo, key, member, ready_ns,
                                        op.threshold, op.timeout_ns));
@@ -263,7 +293,7 @@ __device__ __forceinline__ void experimental_moe_ready(
       ETRACE_AT(ready_ns, 70, epoch, task, data, -1, (op_id << 16) | expert);
 #ifdef NAS_MOE_BRANCH_TRACE
       ETRACE_AT(ready_ns, 80, epoch, task, data, -1,
-          experimental_moe_branch_trace_extra(token * EXPERIMENTAL_MOE_TOP_K + branch,
+          experimental_moe_branch_trace_extra(token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch,
               members, op_id, expert));
 #endif
     }
@@ -405,6 +435,9 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   batch.count = selected.count;
   require_request_slot_invariant(batch.count > 0u &&
       batch.count <= EXPERIMENTAL_MOE_BATCH_CAPACITY);
+  bool attention = op.kind == EXPERIMENTAL_BATCH_ATTENTION;
+  batch.remaining_items = attention ? batch.count : 1u;
+  batch.completed_member_mask = 0u;
   batch.expert_count = selected.second_expert == UINT32_MAX ? 1u : 2u;
   batch.mask[0] = batch.expert;
   if (batch.expert_count == 2u) batch.mask[1] = selected.second_expert;
@@ -421,7 +454,7 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   if (selected.reason == 3u)
     require_request_slot_invariant(state.early_coalesce && state.in_flight < 2u);
   if (batch.expert_count == 2u)
-    require_request_slot_invariant(op.kind < EXPERIMENTAL_BATCH_QKV &&
+    require_request_slot_invariant(experimental_moe_is_expert_projection(op.kind) &&
         selected.group_count == batch.count && // Both whole bins fit.
         ((selected.reason == 3u && state.early_coalesce) ||
          (selected.reason == 2u && state.deadline_coalesce)));
@@ -436,7 +469,7 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
                                    token < request_slot_active_rows(config, slot) &&
                                    branch < op.num_branches);
     auto const &row = state.pending[slot];
-    uint32_t bit = 1u << (token * EXPERIMENTAL_MOE_TOP_K + branch);
+    uint32_t bit = 1u << (token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch);
     uint32_t expert = row.experts[token][branch];
     require_request_slot_invariant((row.pending_mask & bit) != 0u &&
         row.op_id == batch.op_id &&
@@ -455,14 +488,12 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
     uint32_t token_row = slot * EXPERIMENTAL_MOE_CHUNK_ROWS + token;
     uint32_t branch_row = token_row * EXPERIMENTAL_MOE_TOP_K + branch;
     batch.input_rows[j] = op.kind == EXPERIMENTAL_BATCH_W2 ? branch_row : token_row;
-    batch.output_rows[j] = op.kind < EXPERIMENTAL_BATCH_QKV ? branch_row : token_row;
+    batch.output_rows[j] = experimental_moe_is_expert_projection(op.kind) ? branch_row : token_row;
     batch.routing[expert * EXPERIMENTAL_MOE_BATCH_CAPACITY + j] = 1;
   }
   batch.live = 1u;
   state.in_flight++;
   int worker = next_worker;
-  TaskId item = compute_task_id(batch.sequence,
-      EXPERIMENTAL_MOE_ITEM_TAG | static_cast<uint32_t>(free_batch));
   // Kind 77 is a decision snapshot, not a DataId event: data=group_count,
   // task=op_id, epoch=sequence. Its timestamp is the exact eligibility clock.
   ETRACE_AT(now, 77, batch.sequence, batch.op_id, selected.group_count,
@@ -485,11 +516,11 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
 #ifdef NAS_MOE_BRANCH_TRACE
     ETRACE(81, member.epoch, config.data_to_task_id[member.data_id], member.data_id,
         worker, experimental_moe_branch_trace_extra(
-            member.token * EXPERIMENTAL_MOE_TOP_K + member.branch,
+            member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch,
             request_slot_active_rows(config, member.slot) * op.num_branches,
             batch.op_id, experimental_moe_member_expert(batch, m)));
 #endif
-    uint32_t bit = 1u << (member.token * EXPERIMENTAL_MOE_TOP_K + member.branch);
+    uint32_t bit = 1u << (member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch);
     state.pending[member.slot].pending_mask &= ~bit;
   }
 #ifdef NAS_SELECTOR_BREAKDOWN
@@ -502,18 +533,29 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
 #ifdef NAS_DISPATCH_BREAKDOWN
   auto descriptor_end = nas_probe::clock();
 #endif
-  size_t position = worker_positions[worker]++;
-  st_relaxed_gpu_u64(&config.worker_queues[worker]
-      [position % config.per_worker_queue_len], item);
-  __threadfence();
-  // Publish intent precedes the release itself. It cannot follow worker start,
-  // but it is not a claim that the ready tail has already been incremented.
-  ETRACE(76, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
+  // One row/projection item executes the whole bin. Native attention has one
+  // K/V tile per CTA, so each token/head is a separately queued worker item.
+  // All members already belong to this descriptor before the first publication.
+  uint32_t items = attention ? batch.count : 1u;
+  for (uint32_t member = 0; member < items; ++member) {
+    uint32_t tag = EXPERIMENTAL_MOE_ITEM_TAG | static_cast<uint32_t>(free_batch);
+    if (attention)
+      tag |= EXPERIMENTAL_MOE_MEMBER_ITEM_TAG |
+             (member << EXPERIMENTAL_MOE_MEMBER_SHIFT);
+    TaskId work = compute_task_id(batch.sequence, tag);
+    worker = next_worker;
+    size_t position = worker_positions[worker]++;
+    st_relaxed_gpu_u64(&config.worker_queues[worker]
+        [position % config.per_worker_queue_len], work);
+    __threadfence();
+    ETRACE(76, batch.sequence, batch.op_id, DATA_INVALID_ID, worker,
+           attention ? member : batch.expert);
 #ifdef NAS_LATENCY_DIAGNOSTIC
-  nas_probe::buffer(nas_probe::BATCH_ENQUEUE)[free_batch] = nas_probe::clock();
+    nas_probe::buffer(nas_probe::BATCH_ENQUEUE)[free_batch] = nas_probe::clock();
 #endif
-  atom_add_release_gpu_u64(&config.worker_queue_last_ready_task_id[worker], 1);
-  next_worker = (next_worker + 1) % config.num_workers;
+    atom_add_release_gpu_u64(&config.worker_queue_last_ready_task_id[worker], 1);
+    next_worker = (next_worker + 1) % config.num_workers;
+  }
 #ifdef NAS_DENSE_PROMPT_STATS_ADDRESS
   // Measurement stores follow normal worker-queue publication.
   dense_prompt_probe::published(config, batch, selected.reason);
@@ -564,9 +606,21 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
     if (experimental_moe_item(item)) {
       auto &batch = experimental_moe_batch(config, item);
       auto const &op = config.experimental_moe->operators[batch.op_id];
+      bool attention = op.kind == EXPERIMENTAL_BATCH_ATTENTION;
+      uint32_t begin_member = experimental_moe_first_member(item);
+      uint32_t end_member = attention ? begin_member + 1u : batch.count;
       if (threadIdx.x == 0) {
+        require_request_slot_invariant(attention == experimental_moe_member_item(item) &&
+                                      begin_member < batch.count);
+        if (attention) {
+          auto const &member = batch.members[begin_member];
+          task = config.all_tasks[config.data_to_task_id[member.data_id]];
+          // Joined attention's generated code interprets this tag. Keep the
+          // slot/request ID intact for chunk position and private cache lookup.
+          task.task_metadata.kv_idx = 0x8000u | (member.token << 8) | member.branch;
+        }
         ETRACE(73, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
-        for (uint32_t m = 0; m < batch.count; m++) {
+        for (uint32_t m = begin_member; m < end_member; m++) {
           auto const &member = batch.members[m];
           require_request_slot_invariant(member.slot < EXPERIMENTAL_MOE_STATE_SLOTS &&
               member.token < request_slot_active_rows(config, member.slot) &&
@@ -576,10 +630,17 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
           uint32_t branch_row = token_row * EXPERIMENTAL_MOE_TOP_K + member.branch;
           require_request_slot_invariant(
               batch.input_rows[m] == (op.kind == EXPERIMENTAL_BATCH_W2 ? branch_row : token_row) &&
-              batch.output_rows[m] == (op.kind < EXPERIMENTAL_BATCH_QKV ? branch_row : token_row));
+              batch.output_rows[m] == (experimental_moe_is_expert_projection(op.kind) ? branch_row : token_row));
           validate_request_slot_iteration(config, member.data_id, member.epoch);
           ETRACE(4, member.epoch, config.data_to_task_id[member.data_id],
                  member.data_id, worker, batch.sequence);
+#ifdef NAS_MOE_BRANCH_TRACE
+          ETRACE(87, member.epoch, config.data_to_task_id[member.data_id],
+              member.data_id, worker, experimental_moe_branch_trace_extra(
+                  member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch,
+                  request_slot_active_rows(config, member.slot) * op.num_branches,
+                  batch.op_id, experimental_moe_member_expert(batch, m)));
+#endif
         }
       }
       __syncthreads();
@@ -618,6 +679,44 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
               op.weight_map, op.input, batch.routing, batch.mask,
               op.output, batch.input_rows, batch.count, batch.output_rows);
           break;
+#if NAS_BATCH_ALL_OPS
+        case EXPERIMENTAL_BATCH_NORM:
+          nas_row::rmsnorm<EXPERIMENTAL_MOE_H>(op.input, op.norm_weight, op.output,
+              batch.input_rows, batch.output_rows, batch.count, op.epsilon);
+          break;
+        case EXPERIMENTAL_BATCH_TOPK:
+          nas_row::topk<EXPERIMENTAL_MOE_EXPERTS, EXPERIMENTAL_MOE_TOP_K>(
+              op.input, op.topk_weights, op.expert_ranks,
+              batch.input_rows, batch.output_rows, batch.count);
+          break;
+        case EXPERIMENTAL_BATCH_EMBEDDING:
+          nas_row::embedding<EXPERIMENTAL_MOE_H>(op.token_ids, op.embedding_table,
+              op.output, batch.input_rows, batch.output_rows, batch.count);
+          break;
+        case EXPERIMENTAL_BATCH_ADD:
+          nas_row::add<EXPERIMENTAL_MOE_H>(op.input, op.second_input, op.output,
+              batch.input_rows, batch.output_rows, batch.count);
+          break;
+        case EXPERIMENTAL_BATCH_SILU:
+          nas_row::silu<EXPERIMENTAL_MOE_I, EXPERIMENTAL_MOE_TOP_K>(
+              op.input, op.output, batch.input_rows, batch.output_rows, batch.count);
+          break;
+        case EXPERIMENTAL_BATCH_WEIGHTED_SUM:
+          nas_row::weighted_sum<EXPERIMENTAL_MOE_H, EXPERIMENTAL_MOE_TOP_K>(
+              op.input, op.routing_weights, op.output,
+              batch.input_rows, batch.output_rows, batch.count);
+          break;
+        case EXPERIMENTAL_BATCH_ROUTER:
+          nas_moe_probe::dense_linear<EXPERIMENTAL_MOE_H, EXPERIMENTAL_MOE_EXPERTS>(
+              op.weight_map, op.input, batch.routing, batch.mask,
+              op.output, batch.input_rows, batch.count, batch.output_rows);
+          break;
+        case EXPERIMENTAL_BATCH_ATTENTION:
+          // Every worker thread participates in the existing attention CTA.
+          // Its generated variant holds the exact Q/K norm and RoPE constants.
+          _execute_task(&task, config);
+          break;
+#endif
         default:
           require_request_slot_invariant(false);
       }
@@ -639,19 +738,19 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
           compare_async_task_finish(worker, batch, task_timing_start, done);
         }
 #endif
-        for (uint32_t m = 0; m < batch.count; m++) {
+        for (uint32_t m = begin_member; m < end_member; m++) {
           auto const &member = batch.members[m];
           ETRACE(5, member.epoch, config.data_to_task_id[member.data_id],
                  member.data_id, worker, batch.sequence);
 #ifdef NAS_MOE_BRANCH_TRACE
           ETRACE(82, member.epoch, config.data_to_task_id[member.data_id], member.data_id,
               worker, experimental_moe_branch_trace_extra(
-                  member.token * EXPERIMENTAL_MOE_TOP_K + member.branch,
+                  member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch,
                   request_slot_active_rows(config, member.slot) * op.num_branches,
                   batch.op_id, experimental_moe_member_expert(batch, m)));
 #endif
         }
-        experimental_moe_delay_branch(config, batch, worker);
+        experimental_moe_delay_branch(config, batch, worker, begin_member, end_member);
         ETRACE(74, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
         // This is the worker's final descriptor access. Publication includes the
         // captured sequence; the controller fans out captured per-member epochs.
@@ -751,7 +850,15 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
         auto &batch = experimental_moe_batch(config, item);
         auto &state = *config.experimental_moe;
         auto const &op = state.operators[batch.op_id];
-        for (uint32_t m = 0; m < batch.count; m++) {
+        bool attention = op.kind == EXPERIMENTAL_BATCH_ATTENTION;
+        require_request_slot_invariant(attention == experimental_moe_member_item(item));
+        uint32_t begin_member = experimental_moe_first_member(item);
+        uint32_t end_member = attention ? begin_member + 1u : batch.count;
+        require_request_slot_invariant(end_member <= batch.count && batch.remaining_items > 0u);
+        for (uint32_t m = begin_member; m < end_member; m++) {
+          // Catch a repeated queue completion before decrementing the slot join.
+          require_request_slot_invariant((batch.completed_member_mask & (1u << m)) == 0u);
+          batch.completed_member_mask |= 1u << m;
           auto const &member = batch.members[m];
           require_request_slot_invariant(member.slot < EXPERIMENTAL_MOE_STATE_SLOTS &&
               member.token < request_slot_active_rows(config, member.slot) &&
@@ -760,7 +867,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
               state.data_to_op_id[member.data_id] == static_cast<int32_t>(batch.op_id));
           validate_request_slot_iteration(config, member.data_id, member.epoch);
           auto const &row = state.pending[member.slot];
-          uint32_t bit = 1u << (member.token * EXPERIMENTAL_MOE_TOP_K + member.branch);
+          uint32_t bit = 1u << (member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch);
           require_request_slot_invariant((row.pending_mask & bit) == 0u &&
               row.data_id == member.data_id &&
               row.epoch == member.epoch && row.op_id == batch.op_id &&
@@ -769,12 +876,12 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
               state.remaining_branches[member.slot] <=
                   request_slot_active_rows(config, member.slot) * op.num_branches);
           // The completion queue was acquired above: this decrement follows
-          // physical completion and visibility of all writes in the descriptor.
+          // physical completion and visibility of this worker item's writes.
           // Only this scheduler owns the counter, so no atomic is needed.
           uint32_t remaining = --state.remaining_branches[member.slot];
 #ifdef NAS_MOE_BRANCH_TRACE
           uint32_t extra = experimental_moe_branch_trace_extra(
-              member.token * EXPERIMENTAL_MOE_TOP_K + member.branch,
+              member.token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + member.branch,
               remaining, batch.op_id, row.experts[member.token][member.branch]);
           ETRACE(83, member.epoch, config.data_to_task_id[member.data_id],
                  member.data_id, -1, extra);
@@ -797,18 +904,22 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
           NAS_SCHED_TRACE_END(complete_logical, NAS_SCHED_COMPLETE_LOGICAL, 0,
                              member.data_id, member.epoch, batch.sequence);
         }
-        ETRACE(75, batch.sequence, batch.op_id, DATA_INVALID_ID, -1, batch.count);
-        // Retire this physically finished descriptor even when some members'
-        // logical joins still await branches in other descriptors. Keeping it
-        // live until those joins finish could exhaust the pool and deadlock.
+        // Attention can release one slot while another descriptor member still
+        // runs. Keep its immutable storage live until the LAST worker item.
+        if (--batch.remaining_items == 0u) {
+          ETRACE(75, batch.sequence, batch.op_id, DATA_INVALID_ID, -1, batch.count);
+          // Retire this physically finished descriptor even when some members'
+          // logical joins still await branches in other descriptors. Keeping it
+          // live until those joins finish could exhaust the pool and deadlock.
 #ifdef NAS_DENSE_PROMPT_STATS_ADDRESS
-        dense_prompt_probe::retired(batch.op_id,
-            static_cast<uint32_t>(&batch - config.experimental_moe->batches));
+          dense_prompt_probe::retired(batch.op_id,
+              static_cast<uint32_t>(&batch - config.experimental_moe->batches));
 #endif
-        batch.live = 0u;
-        require_request_slot_invariant(config.experimental_moe->in_flight > 0u);
-        config.experimental_moe->in_flight--;
-        occupancy.retire(config.experimental_moe->operators[batch.op_id].kind, batch.count);
+          batch.live = 0u;
+          require_request_slot_invariant(config.experimental_moe->in_flight > 0u);
+          config.experimental_moe->in_flight--;
+          occupancy.retire(config.experimental_moe->operators[batch.op_id].kind, batch.count);
+        }
       } else {
         NAS_SCHED_TRACE_BEGIN(complete_logical);
         experimental_moe_complete_logical(config, get_completion_data_id(item),
@@ -871,7 +982,11 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
       require_request_slot_invariant(lockstep.handle(config, event, worker_positions, occupancy));
 #else
       require_request_slot_invariant(handle_slot_restart_event(
-          config, event, 0, 0, config.num_workers, worker_positions));
+          config, event, 0, 0, config.num_workers, worker_positions
+#if NAS_BATCH_ALL_OPS
+          , &occupancy
+#endif
+          ));
 #endif
 #ifndef NAS_INVESTIGATE_LOCKSTEP_RESTART
       bool bootstrap = event == static_cast<EventId>(config.end_event_index);

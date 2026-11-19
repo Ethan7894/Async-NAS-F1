@@ -36,6 +36,17 @@
 #error "Hot records require the cached, unchecked FIFO baseline"
 #endif
 
+// Additional families are opt-in; the preserved four-projection harness stays valid.
+#ifndef NAS_BATCH_ALL_OPS
+#define NAS_BATCH_ALL_OPS 0
+#endif
+#if NAS_BATCH_ALL_OPS && !NAS_SELECTOR_FIFO
+#error "All-operation batching uses the existing FIFO selector"
+#endif
+#if NAS_BATCH_ALL_OPS && (defined(NAS_INVESTIGATE_ALL_ROWS) || defined(NAS_MOE_OCCUPANCY) || defined(NAS_COMPARE_TASK_TIMING) || defined(NAS_DENSE_PROMPT_STATS_ADDRESS) || defined(NAS_SLOT_POOL_STATS_ADDRESS) || defined(NAS_LATENCY_DIAGNOSTIC))
+#error "Legacy projection-only diagnostics do not describe all-operation bins"
+#endif
+
 namespace mirage { namespace runtime {
 #ifndef NAS_MOE_STATE_SLOTS
 #define NAS_MOE_STATE_SLOTS 16
@@ -55,8 +66,18 @@ constexpr uint32_t EXPERIMENTAL_MOE_TOP_K = NAS_MOE_TOP_K;
 // uses P rows and a decode pass uses one. Physical descriptors select individual
 // token/branch members without changing ownership or the capacity-based strides.
 constexpr uint32_t EXPERIMENTAL_MOE_CHUNK_ROWS = NAS_PREFILL_CHUNK_ROWS;
+// FIFO links identify (slot, token, member branch). A branch is an expert rank
+// for W13/W2, a KV head for attention, and zero for an ordinary row operation.
+// The storage stride is therefore independent of the model's MoE top-k.
+#ifndef NAS_ATTENTION_KV_HEADS
+#define NAS_ATTENTION_KV_HEADS 4
+#endif
+constexpr uint32_t EXPERIMENTAL_MOE_MEMBER_BRANCHES = NAS_BATCH_ALL_OPS
+    ? (EXPERIMENTAL_MOE_TOP_K > NAS_ATTENTION_KV_HEADS
+           ? EXPERIMENTAL_MOE_TOP_K : NAS_ATTENTION_KV_HEADS)
+    : EXPERIMENTAL_MOE_TOP_K;
 constexpr uint32_t EXPERIMENTAL_MOE_PENDING_ROWS =
-    EXPERIMENTAL_MOE_STATE_SLOTS * EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K;
+    EXPERIMENTAL_MOE_STATE_SLOTS * EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES;
 static_assert(EXPERIMENTAL_MOE_CHUNK_ROWS >= 1 && EXPERIMENTAL_MOE_CHUNK_ROWS <= 4,
               "Chunk capacity supports one through four token rows");
 static_assert(EXPERIMENTAL_MOE_TOP_K >= 1 && EXPERIMENTAL_MOE_TOP_K <= 8,
@@ -75,14 +96,22 @@ constexpr uint32_t EXPERIMENTAL_MOE_EXPERTS = 128;
 #define NAS_MOE_POOL 16
 #endif
 constexpr uint32_t EXPERIMENTAL_MOE_POOL = NAS_MOE_POOL;
-static_assert(NAS_MOE_POOL > 0 && NAS_MOE_POOL < 0x80000000ULL,
-              "Descriptor indices must fit below the tagged queue-item bit");
+static_assert(NAS_MOE_POOL > 0 && NAS_MOE_POOL < 0x04000000ULL,
+              "Descriptor indices must fit below the attention member tag bits");
 enum ExperimentalBatchKind : uint32_t {
   EXPERIMENTAL_BATCH_W13 = 0,
   EXPERIMENTAL_BATCH_W2 = 1,
   EXPERIMENTAL_BATCH_QKV = 2,
   EXPERIMENTAL_BATCH_WO = 3,
-  EXPERIMENTAL_BATCH_KINDS = 4,
+  EXPERIMENTAL_BATCH_NORM = 4,
+  EXPERIMENTAL_BATCH_TOPK = 5,
+  EXPERIMENTAL_BATCH_EMBEDDING = 6,
+  EXPERIMENTAL_BATCH_ADD = 7,
+  EXPERIMENTAL_BATCH_SILU = 8,
+  EXPERIMENTAL_BATCH_WEIGHTED_SUM = 9,
+  EXPERIMENTAL_BATCH_ROUTER = 10,
+  EXPERIMENTAL_BATCH_ATTENTION = 11,
+  EXPERIMENTAL_BATCH_KINDS = NAS_BATCH_ALL_OPS ? 12 : 4,
 };
 #ifndef NAS_MOE_LAYERS
 #define NAS_MOE_LAYERS 1
@@ -93,12 +122,17 @@ constexpr uint32_t EXPERIMENTAL_MOE_LAYERS = NAS_MOE_LAYERS;
 static_assert(EXPERIMENTAL_MOE_LAYERS >= 1 && EXPERIMENTAL_MOE_LAYERS <= 48,
               "This experiment supports one through 48 sequential layers");
 // Kinds select CUDA code; concrete operations bind each layer's own tensors.
-constexpr uint32_t EXPERIMENTAL_BATCH_OPERATORS =
-    EXPERIMENTAL_BATCH_KINDS * EXPERIMENTAL_MOE_LAYERS;
-// Branch trace records reserve one byte for op_id. 48 * 4 = 192 fits without
-// changing the trace format or the descriptor's ordinary uint32_t operation ID.
-static_assert(EXPERIMENTAL_BATCH_OPERATORS <= 256,
-              "Branch trace operation IDs must fit in eight bits");
+// Four projection IDs per layer retain their old numbering. Additional native
+// families are appended; repeated norms/adds each receive their own record.
+constexpr uint32_t EXPERIMENTAL_PROJECTION_OPERATORS = 4 * EXPERIMENTAL_MOE_LAYERS;
+#ifndef NAS_BATCH_OPERATOR_CAPACITY
+#define NAS_BATCH_OPERATOR_CAPACITY 1024
+#endif
+constexpr uint32_t EXPERIMENTAL_BATCH_OPERATORS = NAS_BATCH_ALL_OPS
+    ? NAS_BATCH_OPERATOR_CAPACITY : EXPERIMENTAL_PROJECTION_OPERATORS;
+static_assert(EXPERIMENTAL_BATCH_OPERATORS >= EXPERIMENTAL_PROJECTION_OPERATORS &&
+              EXPERIMENTAL_BATCH_OPERATORS <= 2048,
+              "Operation capacity must contain projections and fit the trace ID");
 // The comparison uses complete 16-row native windows. Slot indexing and
 // pending-table scans also support intermediate multiples of sixteen.
 static_assert(EXPERIMENTAL_MOE_STATE_SLOTS >= 16 &&
@@ -142,6 +176,26 @@ static_assert(EXPERIMENTAL_DENSE_QKV_K > 0 && EXPERIMENTAL_DENSE_QKV_N > 0 &&
                   EXPERIMENTAL_DENSE_WO_N % 64 == 0,
               "Compact dense projections require positive 64-aligned K/N");
 constexpr uint32_t EXPERIMENTAL_MOE_ITEM_TAG = 0x80000000u;
+// Ordinary batch items name one descriptor. Attention items additionally name
+// one of its sixteen members: independent CTAs share the immutable descriptor.
+constexpr uint32_t EXPERIMENTAL_MOE_MEMBER_ITEM_TAG = 0x40000000u;
+constexpr uint32_t EXPERIMENTAL_MOE_MEMBER_SHIFT = 26;
+constexpr uint32_t EXPERIMENTAL_MOE_BATCH_INDEX_MASK = 0x03ffffffu;
+
+#ifdef __CUDACC__
+#define NAS_BATCH_INLINE __host__ __device__ __forceinline__
+#else
+#define NAS_BATCH_INLINE inline
+#endif
+NAS_BATCH_INLINE bool experimental_moe_is_expert_projection(uint32_t kind) {
+  return kind == EXPERIMENTAL_BATCH_W13 || kind == EXPERIMENTAL_BATCH_W2;
+}
+NAS_BATCH_INLINE bool experimental_moe_is_projection(uint32_t kind) {
+  return experimental_moe_is_expert_projection(kind) ||
+         kind == EXPERIMENTAL_BATCH_QKV || kind == EXPERIMENTAL_BATCH_WO ||
+         kind == EXPERIMENTAL_BATCH_ROUTER;
+}
+#undef NAS_BATCH_INLINE
 
 // A transient selector row, reconstructed from its slot; never stored in state.
 struct ExperimentalMoePending {
@@ -156,9 +210,9 @@ struct ExperimentalMoePending {
 struct ExperimentalMoePendingSlot {
   uint32_t pending_mask, data_id, epoch, op_id;
   unsigned long long ready_ns;
-  uint32_t experts[EXPERIMENTAL_MOE_CHUNK_ROWS][EXPERIMENTAL_MOE_TOP_K];
+  uint32_t experts[EXPERIMENTAL_MOE_CHUNK_ROWS][EXPERIMENTAL_MOE_MEMBER_BRANCHES];
 };
-static_assert(EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K <= 32,
+static_assert(EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES <= 32,
               "One pending bit per token/branch member must fit in uint32_t");
 
 // One native operator family binds one layer's shared tensors. Its kind selects
@@ -171,6 +225,15 @@ struct ExperimentalBatchOperator {
   int32_t const *routing; // Only MoE: token-major [S*P,128], ranks 1..R; zero is absent.
   uint32_t threshold;
   unsigned long long timeout_ns;
+  // Named row-kernel bindings. Only the fields required by kind are populated;
+  // no field doubles as a differently typed output or weight descriptor.
+  void *second_input, *norm_weight, *embedding_table;
+  int64_t const *token_ids;
+  float *topk_weights;
+  int32_t *expert_ranks;
+  float const *routing_weights;
+  uint32_t embedding_vocab;
+  float epsilon;
 };
 
 struct ExperimentalMoeMember {
@@ -182,11 +245,16 @@ struct alignas(16) ExperimentalMoeBatch {
   // storage. A late completion may never refer to a new occupant of that storage.
   uint32_t sequence, live, op_id, expert, count; // expert is the first mask entry.
   uint32_t expert_count; // At most two for early or deadline coalescing.
+  // The controller alone decrements this count. Ordinary bins publish one
+  // completion; attention publishes one per selected token/head worker item.
+  uint32_t remaining_items, completed_member_mask;
   ExperimentalMoeMember members[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   // Compact physical rows gather/scatter independently. Let t=slot*P+token:
   // W13 reads t and writes t*R+branch; W2 reads/writes t*R+branch.
-  // Dense QKV/W_O reads and writes t, with branch=0. This lets a descriptor
-  // mix prefill rows and decode rows without moving their activation buffers.
+  // Row operations and dense projections read/write t. SiLU and the weighted
+  // sum address all R branch vectors inside their adapter. Attention maps also
+  // name t, while its copied TaskDesc selects the head's private output region.
+  // This mixes prefill/decode members without moving activation buffers.
   alignas(16) uint32_t input_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) uint32_t output_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   // Expert-major membership. Only mask[0..expert_count) rows are read by the
@@ -200,12 +268,13 @@ struct alignas(16) ExperimentalMoeBatch {
 
 // Temporary bin statistics owned by the ONE controller. Separate arrays keep
 // the 16-bit counts compact (a count/timestamp struct would have padding).
-// A token routes to distinct experts, so one bin has at most S*P members, not
-// S*P*R. The routing checks in experimental_moe_ready enforce that invariant.
+// A MoE token routes to distinct experts, so each expert bin has at most S*P
+// members. Attention puts every head in expert-zero, allowing S*P*Hkv members.
+// Check that larger bound before retaining compact uint16_t FIFO counts.
 constexpr uint32_t EXPERIMENTAL_MOE_SELECTION_BINS =
     EXPERIMENTAL_BATCH_OPERATORS * EXPERIMENTAL_MOE_EXPERTS;
 static_assert(uint64_t(EXPERIMENTAL_MOE_STATE_SLOTS) *
-                  EXPERIMENTAL_MOE_CHUNK_ROWS <= UINT16_MAX,
+                  EXPERIMENTAL_MOE_CHUNK_ROWS * (NAS_BATCH_ALL_OPS ? NAS_ATTENTION_KV_HEADS : 1u) <= UINT16_MAX,
               "A selector bin must fit in its uint16_t count");
 struct ExperimentalMoeSelectionScratch {
   uint16_t count[EXPERIMENTAL_MOE_SELECTION_BINS];
@@ -261,6 +330,7 @@ struct ExperimentalMoeFifo {
 
 struct ExperimentalMoeState {
   ExperimentalBatchOperator operators[EXPERIMENTAL_BATCH_OPERATORS];
+  uint32_t num_operators; // Populated prefix; capacity is a checked upper bound.
   // -1 denotes ordinary work. A disabled marked dense operation keeps its ID
   // here, but its ready task follows the ordinary worker path.
   int32_t const *data_to_op_id;
@@ -269,7 +339,8 @@ struct ExperimentalMoeState {
   uint32_t deadline_coalesce;
   // Sequential layers permit one unfinished batched logical operation per slot.
   // The single scheduler owns both arrays. remaining_branches counts the live
-  // n*R token/branch members (n=P for prefill, n=1 for decode). Only zero
+  // n*members_per_token unfinished members (n=P for prefill, n=1 for decode):
+  // one per row, R for expert projections, or Hkv for attention. Only zero
   // completes the logical DataId.
   uint32_t remaining_branches[EXPERIMENTAL_MOE_STATE_SLOTS];
   // active_data[slot] is an OPTIONAL correctness guard, not needed for valid
@@ -277,8 +348,9 @@ struct ExperimentalMoeState {
   // to enforce the one-unfinished-operation assumption. Clear active BEFORE
   // complete_logical, because that call may immediately ready another operation.
   uint32_t active_data[EXPERIMENTAL_MOE_STATE_SLOTS];
-  // op_id identifies both layer and kind. Dense uses branch zero for each
-  // active token; MoE may use all R branches. A decode pass uses only token 0.
+  // op_id identifies a concrete native family. Ordinary row operations use
+  // branch zero; MoE uses R expert branches; attention uses Hkv head branches.
+  // A decode pass uses only token zero, keeping the same capacity-based strides.
   ExperimentalMoePendingSlot pending[EXPERIMENTAL_MOE_STATE_SLOTS];
   // Single-controller storage stays off the thread-local stack. FIFO bins are
   // persistent readiness state. Histogram/legacy instead rebuild scratch on

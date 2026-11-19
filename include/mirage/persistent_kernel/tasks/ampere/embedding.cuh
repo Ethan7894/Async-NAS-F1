@@ -39,11 +39,15 @@ __device__ __forceinline__ void
   }
 }
 
-template <typename T, int BATCH_SIZE, int CHUNK_SIZE, int OUTPUT_DIM_SIZE>
+template <typename T, int BATCH_SIZE, int CHUNK_SIZE, int OUTPUT_DIM_SIZE,
+          bool INDEXED_ROWS = false>
 __device__ __forceinline__ void
     embedding_kernel(void const *__restrict__ input_ptr,
                      void const *__restrict__ embedding_ptr,
-                     void *__restrict__ output_ptr) {
+                     void *__restrict__ output_ptr,
+                     uint32_t const *input_rows = nullptr,
+                     uint32_t const *output_rows = nullptr,
+                     int row_count = BATCH_SIZE) {
   // barrier for first 4 worker warps
   // TODO:(Jianan Ji) In vllm, type should be int32_t instead of int64_t.
   int64_t const *__restrict__ input_ids =
@@ -52,19 +56,22 @@ __device__ __forceinline__ void
   T *__restrict__ output = static_cast<T *>(output_ptr);
 
 #pragma unroll
-  for (int batch_idx = 0; batch_idx < BATCH_SIZE; batch_idx++) {
-    int64_t wordIdx = input_ids[batch_idx];
+  for (int batch_idx = 0; batch_idx < (INDEXED_ROWS ? row_count : BATCH_SIZE); batch_idx++) {
+    // Input IDs and outputs use token rows; the shared table still uses vocab IDs.
+    uint32_t const input_row = INDEXED_ROWS ? input_rows[batch_idx] : batch_idx;
+    uint32_t const output_row = INDEXED_ROWS ? output_rows[batch_idx] : batch_idx;
+    int64_t wordIdx = input_ids[input_row];
     if (wordIdx >= 0) {
 #pragma unroll
       for (int i = threadIdx.x; i < CHUNK_SIZE; i += blockDim.x) {
-        output[batch_idx * OUTPUT_DIM_SIZE + i] =
+        output[size_t(output_row) * OUTPUT_DIM_SIZE + i] =
             embedding[wordIdx * OUTPUT_DIM_SIZE + i];
       }
     } else {
       // TODO: This might not be necessary
       for (int i = threadIdx.x; i < CHUNK_SIZE;
            i += blockDim.x) { // writing 0 to output
-        output[batch_idx * OUTPUT_DIM_SIZE + i] = T(0.0f);
+        output[size_t(output_row) * OUTPUT_DIM_SIZE + i] = T(0.0f);
       }
     }
   }

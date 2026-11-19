@@ -29,6 +29,14 @@
 // ContextIO can also bind fixed sequences: one sequence stays in each slot.
 // With neither option, retain shared END. Global token/KV metadata is unused.
 
+#if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
+// The experimental runtime is included later in the same translation unit.
+// Keep root admission here, so a dispatch control item visits its roots once.
+struct NasMoeOccupancy;
+__device__ __forceinline__ void experimental_moe_ready(
+    ResidentRuntimeConfig const &, DataId, uint32_t, int &, size_t *, NasMoeOccupancy &);
+#endif
+
 constexpr uint32_t SLOT_CONTROL_TAG = 0x80000000u;
 constexpr uint32_t SLOT_DISPATCH_TAG = 0x40000000u;
 constexpr uint32_t SLOT_CONTROL_ID_MASK = 0x3fffffffu;
@@ -270,7 +278,11 @@ prepare_decode_request(ResidentRuntimeConfig const &config,
 // The 48-layer demo scans its short binding list only on the first decode pass.
 __device__ __forceinline__ int
 prepare_request_attention(ResidentRuntimeConfig const &config,
-                          TaskDesc const *task_desc) {
+                          TaskDesc const *task_desc,
+                          int head_offset_elements = 0) {
+  // Old descriptors already point at one head. A joined-head descriptor uses
+  // this additional offset when its ordinary/selected member restores a head.
+  // Native prefill only needs the position below and does not copy a prefix.
   int slot = task_desc->task_metadata.request_id;
   require_request_slot_invariant(slot >= 0 && slot < config.num_request_slots);
   if (config.prefill_chunk_capacity > 0) {
@@ -284,8 +296,8 @@ prepare_request_attention(ResidentRuntimeConfig const &config,
   int step = config.decode_generated_lengths[request];
   require_request_slot_invariant(prefix >= 0 && step >= 0 && prefix + step < 64);
   if (step == 0) {
-    auto *k = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[1]);
-    auto *v = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[2]);
+    auto *k = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[1]) + head_offset_elements;
+    auto *v = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[2]) + head_offset_elements;
     bool matched = false;
     for (int i = 0; i < config.num_request_kv_bindings; i++) {
       auto const &binding = config.request_kv_bindings[i];
@@ -524,7 +536,11 @@ dispatch_slot(ResidentRuntimeConfig const &config,
                uint32_t slot, uint32_t epoch,
                unsigned long long my_first_worker,
                unsigned long long my_last_worker,
-               size_t *worker_queue_next_free_task_pos) {
+               size_t *worker_queue_next_free_task_pos
+#if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
+               , NasMoeOccupancy *occupancy = nullptr
+#endif
+               ) {
   for (uint32_t i = config.slot_data_offsets[slot];
        i < config.slot_data_offsets[slot + 1]; i++) {
     DataId data = config.slot_data_ids[i];
@@ -549,6 +565,23 @@ dispatch_slot(ResidentRuntimeConfig const &config,
     if (root) {
       ETRACE(3, epoch, task, data, worker, DATA_INVALID_ID);
     }
+#if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
+    if (root && config.experimental_moe != nullptr) {
+      auto const &state = *config.experimental_moe;
+      int32_t op_id = state.data_to_op_id[data];
+      require_request_slot_invariant(op_id == -1 ||
+          (op_id >= 0 && static_cast<uint32_t>(op_id) < state.num_operators));
+      if (op_id >= 0 && state.operators[op_id].enabled) {
+        require_request_slot_invariant(occupancy != nullptr);
+        // Family enablement is immutable. ready() cannot take its ordinary
+        // enqueue branch here, so these unused queue arguments are intentional.
+        int unused_next_worker = 0;
+        experimental_moe_ready(config, data, epoch, unused_next_worker,
+                               nullptr, *occupancy);
+        continue; // Do not also enqueue this same root as an ordinary task.
+      }
+    }
+#endif
     enqueue_worker_item(config, worker,
                         &worker_queue_next_free_task_pos[worker - my_first_worker],
                         compute_task_id(epoch, task));
@@ -562,7 +595,11 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
                           EventId item, int scheduler,
                           unsigned long long my_first_worker,
                           unsigned long long my_last_worker,
-                          size_t *worker_queue_next_free_task_pos) {
+                          size_t *worker_queue_next_free_task_pos
+#if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
+               , NasMoeOccupancy *occupancy = nullptr
+#endif
+               ) {
   if (!slot_restart_enabled(config) || item == 0u) {
     return false; // Retain the existing termination-event handling.
   }
@@ -596,7 +633,11 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
       slot < static_cast<uint32_t>(config.num_request_slots) && epoch != 0u);
   if ((static_cast<uint32_t>(item) & SLOT_DISPATCH_TAG) != 0u) {
     dispatch_slot(config, slot, epoch, my_first_worker, my_last_worker,
-                   worker_queue_next_free_task_pos);
+                   worker_queue_next_free_task_pos
+#if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
+                   , occupancy
+#endif
+                   );
   } else {
     require_request_slot_invariant(scheduler == 0);
     ETRACE(36, epoch, slot, DATA_INVALID_ID, -1, 0);
@@ -664,20 +705,27 @@ static void validate_slot_attention_bindings(
     auto const &k = data[d].inputs[1];
     // Use the same derived widths as registration. The 64-token / D=128
     // limits remain explicit until other kernel configurations are validated.
-    if (k.num_dims != 4 || k.dim[1] != 64 || k.dim[3] != 128 ||
+    if (k.num_dims != 4 || k.dim[1] != 64 || k.dim[3] != 128 || k.dim[2] < 1 ||
         o.num_dims != 2 || o.dim[1] % k.dim[3] != 0 ||
         k.stride[1] % k.dim[3] != 0)
       throw std::runtime_error("Slot attention requires consistent heads, D=128 and P=64");
     int const page_size = k.dim[1], head_dim = k.dim[3];
-    int const heads = k.stride[1] / head_dim, ratio = o.dim[1] / head_dim;
+    int const heads = k.stride[1] / head_dim;
+    // Old attention views contain one head; joined attention contains all heads.
+    // Both keep the original full-page stride, so private ownership still uses
+    // physical tensor ranges rather than assuming a head-sized contiguous page.
+    int const local_heads = k.dim[2];
+    int const ratio = o.dim[1] / (local_heads * head_dim);
     auto row = [&](TensorDesc const &t, int width) {
       return t.base_ptr != nullptr && t.data_type == mirage::type::DT_BFLOAT16 &&
              t.num_dims == 2 && t.dim[0] == NAS_PREFILL_CHUNK_ROWS &&
              t.dim[1] == width &&
-             int64_t(t.stride[0]) == int64_t(heads) * width && t.stride[1] == 1;
+             int64_t(t.stride[0]) == int64_t(heads) * width / local_heads && t.stride[1] == 1;
     };
-    if (heads < 1 || (ratio != 4 && ratio != 8) ||
-        !row(q, (ratio + 2) * head_dim) || !row(o, ratio * head_dim))
+    if (heads < 1 || (local_heads != 1 && local_heads != heads) ||
+        (ratio != 4 && ratio != 8) ||
+        !row(q, local_heads * (ratio + 2) * head_dim) ||
+        !row(o, local_heads * ratio * head_dim))
       throw std::runtime_error("Slot attention requires a GQA4/GQA8 query chunk matching NAS_PREFILL_CHUNK_ROWS");
     // Optional pairs are norm weights first, then RoPE tables. A five-input
     // task can have either pair; ranks distinguish them without new GPU state.
@@ -700,7 +748,7 @@ static void validate_slot_attention_bindings(
       auto const &view = data[d].inputs[i];
       if (view.base_ptr == nullptr || view.data_type != mirage::type::DT_BFLOAT16 ||
           view.num_dims != 4 || view.dim[0] != 1 || view.dim[1] != page_size ||
-          view.dim[2] != 1 || view.dim[3] != head_dim ||
+          view.dim[2] != local_heads || view.dim[3] != head_dim ||
           int64_t(view.stride[0]) != int64_t(page_size) * heads * head_dim ||
           int64_t(view.stride[1]) != int64_t(heads) * head_dim ||
           view.stride[2] != static_cast<size_t>(head_dim) || view.stride[3] != 1 ||
@@ -711,7 +759,7 @@ static void validate_slot_attention_bindings(
       uintptr_t base = reinterpret_cast<uintptr_t>(view.base_ptr);
       for (int token = 0; token < page_size; token++) {
         uintptr_t begin = base + size_t(token) * view.stride[1] * 2;
-        cache_rows.push_back({begin, begin + size_t(head_dim) * 2});
+        cache_rows.push_back({begin, begin + size_t(local_heads) * head_dim * 2});
       }
     }
   }
@@ -1335,6 +1383,19 @@ static SlotRestartPlan make_slot_restart_plan(
       physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
           (moe ? EXPERIMENTAL_MOE_TOP_K : 1u);
     }
+#if NAS_BATCH_ALL_OPS
+    if (config.experimental_moe != nullptr) {
+      // A bin can split into one worker item per member. Bound that worst case
+      // even for disabled families, and charge attention's KV heads separately.
+      // Native prefill limits already count consumed tokens; legacy limits
+      // count passes and must also include the chunk's capacity rows.
+      uint32_t branches = type == TASK_ATTENTION_SLOT_HOPPER
+          ? NAS_ATTENTION_KV_HEADS
+          : (type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2
+                 ? EXPERIMENTAL_MOE_TOP_K : 1u);
+      physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) * branches;
+    }
+#endif
 #endif
     // Residual and argmax views are checked by validate_context_io_bindings.
     // Keep these tasks scoped to ContextIO; the fixed-tensor policy does not

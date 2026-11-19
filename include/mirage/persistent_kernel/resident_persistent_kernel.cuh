@@ -3335,7 +3335,7 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
                                    resident_tasks, slot_ids);
 #ifdef MIRAGE_EXPERIMENTAL_MOE_BATCHING
   init_experimental_moe(global_runtime_config, all_tasks, all_fulldata,
-                        slot_ids, data_to_task_id);
+                        resident_tasks, slot_ids, data_to_task_id);
 #endif
   SlotRestartPlan slot_restart = make_slot_restart_plan(
       global_runtime_config, all_tasks, all_data, slot_ids,

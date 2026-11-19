@@ -116,7 +116,7 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     uint64_t oldest = fifo.oldest[key];
 #else
     constexpr uint32_t members_per_slot =
-        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K;
+        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     uint64_t oldest = pending[fifo.head[key] / members_per_slot].ready_ns;
 #endif
     bool threshold = count >= op.threshold;
@@ -143,10 +143,10 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
                           ? selected.group_count : EXPERIMENTAL_MOE_BATCH_CAPACITY;
     uint32_t member = fifo.head[best_key];
     for (uint32_t j = 0; j < target; ++j) {
-      uint32_t token_row = member / EXPERIMENTAL_MOE_TOP_K;
+      uint32_t token_row = member / EXPERIMENTAL_MOE_MEMBER_BRANCHES;
       selected.slots[j] = token_row / EXPERIMENTAL_MOE_CHUNK_ROWS;
       selected.tokens[j] = token_row % EXPERIMENTAL_MOE_CHUNK_ROWS;
-      selected.branches[j] = member % EXPERIMENTAL_MOE_TOP_K;
+      selected.branches[j] = member % EXPERIMENTAL_MOE_MEMBER_BRANCHES;
       member = fifo.next[member];
     }
     selected.count = target;
@@ -186,7 +186,7 @@ NAS_MOE_FIFO_INLINE bool experimental_moe_fifo_commit(
   // selected member advances the head past the entire captured prefix.
   uint32_t j = selected.count - 1u;
   uint32_t last = (selected.slots[j] * EXPERIMENTAL_MOE_CHUNK_ROWS +
-                   selected.tokens[j]) * EXPERIMENTAL_MOE_TOP_K + selected.branches[j];
+                   selected.tokens[j]) * EXPERIMENTAL_MOE_MEMBER_BRANCHES + selected.branches[j];
   fifo.head[key] = fifo.next[last];
 #if NAS_FIFO_HOT_RECORDS
   bin.count -= selected.count;
@@ -200,7 +200,7 @@ NAS_MOE_FIFO_INLINE bool experimental_moe_fifo_commit(
     fifo.active_position[key] = 0u;
   } else {
     constexpr uint32_t members_per_slot =
-        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K;
+        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     bin.oldest = pending[fifo.head[key] / members_per_slot].ready_ns;
   }
 #else
@@ -213,7 +213,7 @@ NAS_MOE_FIFO_INLINE bool experimental_moe_fifo_commit(
     // Only an oversized bin leaves a new head. Read its timestamp ONCE here,
     // rather than chasing the head on every subsequent selection attempt.
     constexpr uint32_t members_per_slot =
-        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K;
+        EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     fifo.oldest[key] = pending[fifo.head[key] / members_per_slot].ready_ns;
 #endif
   }

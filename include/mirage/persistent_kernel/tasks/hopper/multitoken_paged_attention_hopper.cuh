@@ -50,7 +50,11 @@ template <typename T,
           // [max_seq_len, ROTARY_DIM]. Default = full-dim NeoX RoPE.
           int ROTARY_DIM = HEAD_DIM,
           // Rows between consecutive pages. 0 = packed layout.
-          int PAGE_STRIDE_ROWS = 0>
+          int PAGE_STRIDE_ROWS = 0,
+          // A binned member owns one query token, but still reads K/V from
+          // the entire current chunk. Existing callers retain the whole-chunk
+          // implementation and its arithmetic when this option is false.
+          bool SELECTED_QUERY = false>
 __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     void *paged_k_cache_ptr,
     void *paged_v_cache_ptr,
@@ -70,7 +74,10 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     void *qkv_ptr,
     void *output_ptr,
     void *lse = nullptr,
-    int kv_idx = 0) {
+    int kv_idx = 0,
+    int selected_query = 0) {
+  static_assert(!SELECTED_QUERY || !PARTITION_KV,
+                "Selected-query attention currently requires an unsplit KV page");
   // Stride between consecutive pages of K or V.
   constexpr int PAGE_STRIDE =
       PAGE_STRIDE_ROWS > 0 ? PAGE_STRIDE_ROWS : PAGE_SIZE;
@@ -103,7 +110,12 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
   if (first_token_pos == last_token_pos) {
     return;
   }
-  int const num_tokens = last_token_pos - first_token_pos;
+  int const chunk_tokens = last_token_pos - first_token_pos;
+  int const query_offset = SELECTED_QUERY ? selected_query : 0;
+  int const num_tokens = SELECTED_QUERY ? 1 : chunk_tokens;
+  if constexpr (SELECTED_QUERY) {
+    assert(selected_query >= 0 && selected_query < chunk_tokens);
+  }
 
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
   int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
@@ -118,7 +130,11 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
   if (seq_len <= 0) {
     return;
   }
-  int const finished_seq_len = global_seq_len - num_tokens;
+  // This boundary belongs to the original chunk, not to the selected query.
+  // Another member can still be computing an earlier token in that chunk;
+  // its K/V must come from QKV rather than an unfinished cache write.
+  int const finished_seq_len = global_seq_len - chunk_tokens;
+  int const first_query_position = finished_seq_len + query_offset;
   int kv_cache_offset = PARTITION_KV ? kv_idx * SEQ_LEN : 0;
 
   // Load the paged KV indices into shared memory
@@ -144,15 +160,17 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 
   __syncthreads();
 
-  T const *__restrict__ d_q =
+  T const *__restrict__ d_chunk =
       reinterpret_cast<T const *>(qkv_ptr) + first_token_pos * QKV_STRIDE;
-  T const *__restrict__ d_k = d_q + NUM_QO_PER_KV * HEAD_DIM;
+  T const *__restrict__ d_q = d_chunk + query_offset * QKV_STRIDE;
+  T const *__restrict__ d_k = d_chunk + NUM_QO_PER_KV * HEAD_DIM;
   T const *__restrict__ d_v = d_k + HEAD_DIM;
   T *__restrict__ d_paged_k_cache = reinterpret_cast<T *>(paged_k_cache_ptr);
   T *__restrict__ d_paged_v_cache = reinterpret_cast<T *>(paged_v_cache_ptr);
 
   T *__restrict__ d_output =
-      reinterpret_cast<T *>(output_ptr) + first_token_pos * O_STRIDE;
+      reinterpret_cast<T *>(output_ptr) +
+      (first_token_pos + query_offset) * O_STRIDE;
 
   //  DTensors' layouts
   using QDmem =
@@ -328,7 +346,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
         // a masked probability of zero does not suppress a stale NaN in V.
         load_smem_with_predict(k_buffer_smem(dst_row, col), k_dmem(0, 0), false);
         load_smem_with_predict(v_buffer_smem(dst_row, col), v_dmem(0, 0), false);
-      } else if (dst_row + kv_cache_offset < global_seq_len - num_tokens) {
+      } else if (dst_row + kv_cache_offset < finished_seq_len) {
         // load from KV Cache
         // int page_idx = page_indices[(dst_row + cp_finished_seq_len) /
         // PAGE_SIZE];
@@ -340,7 +358,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
                   paged_v_cache_dmem(src_row, col));
       } else {
         // load from QKV
-        int src_row = dst_row + kv_cache_offset - (global_seq_len - num_tokens);
+        int src_row = dst_row + kv_cache_offset - finished_seq_len;
         load_smem(k_buffer_smem(dst_row, col), k_dmem(src_row, col));
         load_smem(v_buffer_smem(dst_row, col), v_dmem(src_row, col));
       }
@@ -379,7 +397,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
             load_smem_with_predict(k_smem(dst_row, col), k_dmem(0, 0), false);
             load_smem_with_predict(v_smem(dst_row, col), v_dmem(0, 0), false);
           } else if (dst_row + (iter + 1) * KV_TILE_SIZE + kv_cache_offset <
-              global_seq_len - num_tokens) {
+              finished_seq_len) {
             // load from KV Cache
             // int page_idx =
             //    page_indices[(dst_row + cp_finished_seq_len) / PAGE_SIZE];
@@ -392,7 +410,7 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
           } else {
             // load from QKV
             int src_row = dst_row + (iter + 1) * KV_TILE_SIZE +
-                          kv_cache_offset - (global_seq_len - num_tokens);
+                          kv_cache_offset - finished_seq_len;
             load_smem(k_smem(dst_row, col), k_dmem(src_row, col));
             load_smem(v_smem(dst_row, col), v_dmem(src_row, col));
           }
@@ -498,9 +516,9 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
               0 /*token_offset*/,
               rope,
               static_cast<T const *>(cos_ptr) +
-                  (global_seq_len - num_tokens) * ROTARY_DIM,
+                  first_query_position * ROTARY_DIM,
               static_cast<T const *>(sin_ptr) +
-                  (global_seq_len - num_tokens) * ROTARY_DIM);
+                  first_query_position * ROTARY_DIM);
         }
         // K norm
         if (kv_tokens_to_process > 0) {
@@ -538,9 +556,9 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
                                     ROTARY_DIM>(
                 q_smem,
                 static_cast<T const *>(cos_ptr) +
-                    (token_idx + global_seq_len - num_tokens) * ROTARY_DIM,
+                    (token_idx + first_query_position) * ROTARY_DIM,
                 static_cast<T const *>(sin_ptr) +
-                    (token_idx + global_seq_len - num_tokens) * ROTARY_DIM,
+                    (token_idx + first_query_position) * ROTARY_DIM,
                 token_idx);
           }
         }
@@ -576,6 +594,12 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
              elem_idx += NUM_THREADS) {
           int token_idx = elem_idx / HEAD_DIM;
           int col = elem_idx % HEAD_DIM;
+          if constexpr (SELECTED_QUERY) {
+            // Only this member writes its token/head's cache entry. Other
+            // members may read the same current-chunk QKV concurrently.
+            int position = token_idx + first_kv_token_to_process + kv_cache_offset;
+            if (position != first_query_position) continue;
+          }
           int page_offset =
               (token_idx + first_kv_token_to_process + kv_cache_offset) %
               PAGE_SIZE;
@@ -629,7 +653,8 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
           int token_idx = row / NUM_QO_PER_KV;
           bool is_valid =
               (row < num_tokens * NUM_QO_PER_KV) &&
-              (col + iter * KV_TILE_SIZE <= token_idx + seq_len - num_tokens);
+              (col + iter * KV_TILE_SIZE <=
+               token_idx + seq_len - chunk_tokens + query_offset);
           x_frag_f[m][frag_idx] = is_valid ? x_frag_f[m][frag_idx] : -inf;
           m_local[m][(frag_idx & 0x3) >> 1] =
               max(m_local[m][(frag_idx & 0x3) >> 1], x_frag_f[m][frag_idx]);

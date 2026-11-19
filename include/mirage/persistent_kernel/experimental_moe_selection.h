@@ -106,12 +106,12 @@ NAS_MOE_SELECTION_INLINE ExperimentalMoePending experimental_moe_row(
     ExperimentalMoePendingSlot const (&pending)[EXPERIMENTAL_MOE_STATE_SLOTS],
     uint32_t index) {
   constexpr uint32_t members_per_slot =
-      EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_TOP_K;
+      EXPERIMENTAL_MOE_CHUNK_ROWS * EXPERIMENTAL_MOE_MEMBER_BRANCHES;
   auto const &slot = pending[index / members_per_slot];
   uint32_t member = index % members_per_slot;
   if ((slot.pending_mask & (1u << member)) == 0u) return {};
-  uint32_t expert = slot.experts[member / EXPERIMENTAL_MOE_TOP_K]
-                                [member % EXPERIMENTAL_MOE_TOP_K];
+  uint32_t expert = slot.experts[member / EXPERIMENTAL_MOE_MEMBER_BRANCHES]
+                                [member % EXPERIMENTAL_MOE_MEMBER_BRANCHES];
   return {1u, slot.data_id, slot.epoch, expert, slot.op_id, slot.ready_ns};
 }
 
@@ -339,10 +339,10 @@ NAS_MOE_SELECTION_INLINE ExperimentalMoeSelection experimental_moe_select(
         next_row = index;
       }
     }
-    uint32_t token_row = next_row / EXPERIMENTAL_MOE_TOP_K;
+    uint32_t token_row = next_row / EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     selected.slots[j] = token_row / EXPERIMENTAL_MOE_CHUNK_ROWS;
     selected.tokens[j] = token_row % EXPERIMENTAL_MOE_CHUNK_ROWS;
-    selected.branches[j] = next_row % EXPERIMENTAL_MOE_TOP_K;
+    selected.branches[j] = next_row % EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     previous_time = next_time;
     previous_row = next_row;
   }
@@ -426,10 +426,10 @@ NAS_MOE_SELECTION_INLINE ExperimentalMoeSelection experimental_moe_select_histog
       if (!row.pending || row.op_id != static_cast<uint32_t>(selected.op_id) ||
           row.expert != selected.expert) continue;
       uint32_t j = selected.count++;
-      uint32_t token_row = index / EXPERIMENTAL_MOE_TOP_K;
+      uint32_t token_row = index / EXPERIMENTAL_MOE_MEMBER_BRANCHES;
       selected.slots[j] = token_row / EXPERIMENTAL_MOE_CHUNK_ROWS;
       selected.tokens[j] = token_row % EXPERIMENTAL_MOE_CHUNK_ROWS;
-      selected.branches[j] = index % EXPERIMENTAL_MOE_TOP_K;
+      selected.branches[j] = index % EXPERIMENTAL_MOE_MEMBER_BRANCHES;
     }
   }
   experimental_moe_selection_stamp(timing, 3);

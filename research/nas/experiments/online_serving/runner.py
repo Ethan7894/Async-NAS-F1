@@ -30,7 +30,7 @@ def save(path, value):
 
 
 @contextmanager
-def compile_options(output, work_capacity, control_capacity, slots=16, descriptors=16):
+def compile_options(output, work_capacity, control_capacity, slots=16, descriptors=16, all_ops=False):
     """Keep the validated FIFO and kernels; add no timing or scheduling policy."""
     module = importlib.import_module('mirage.mpk.persistent_kernel')
     original = module.get_compile_command
@@ -49,6 +49,8 @@ def compile_options(output, work_capacity, control_capacity, slots=16, descripto
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={work_capacity}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={control_capacity}',
         ]
+        if all_ops:
+            flags += ['-DNAS_BATCH_ALL_OPS=1', '-DNAS_ATTENTION_KV_HEADS=4']
         cmd[1:1] = flags
         save(output / 'compile_command.json', cmd)
         return cmd
@@ -70,7 +72,8 @@ class ResidentModelRunner:
 
     def __init__(self, *, output, checkpoint=DEFAULT_CHECKPOINT, packed_weights=DEFAULT_PACKED,
                  max_requests=64, ring_capacity=8, dense_batching='none',
-                 slots=16, descriptors=16, shared_weights=None, weights_source=None):
+                 slots=16, descriptors=16, shared_weights=None, weights_source=None,
+                 all_ops_mode=None, row_batch_rows=1, row_timeout_us=0):
         if slots not in (16, 32, 64, 128) or descriptors not in (16, 32, 64):
             raise ValueError('Use a slot/pool configuration from this controlled sweep')
         if type(max_requests) is not int or max_requests <= 0:
@@ -79,6 +82,14 @@ class ResidentModelRunner:
             raise ValueError('ring_capacity must be a positive power of two')
         if dense_batching not in ('none', 'qkv', 'wo', 'both'):
             raise ValueError('Unknown dense batching mode')
+        if all_ops_mode not in (None, 'baseline', 'norm', 'topk', 'norm_topk', 'all'):
+            raise ValueError('Unknown concrete-family batching mode')
+        if not 1 <= row_batch_rows <= 16 or row_timeout_us < 0:
+            raise ValueError('Row bins require threshold 1..16 and nonnegative timeout')
+        joined_attention = all_ops_mode is not None
+        # Baseline keeps the same joined graph but disables new bins. Omitting
+        # the option preserves the original per-head attention graph.
+        os.environ.pop('MIRAGE_BATCH_FAMILIES', None)
         output = Path(output).resolve()
         output.mkdir(parents=True, exist_ok=False)
         self.output = output
@@ -95,6 +106,9 @@ class ResidentModelRunner:
             MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0',
             MIRAGE_COMPARE_SEQUENCE_REPEATS='1', MPK_MAX_TOKENS_PER_REQUEST='64')
 
+        if all_ops_mode is not None:
+            os.environ.update(MIRAGE_ROW_BATCH_ROWS=str(row_batch_rows),
+                              MIRAGE_ROW_TIMEOUT_US=str(row_timeout_us))
         import torch
         import mirage as mi
         import mirage.core
@@ -121,6 +135,7 @@ class ResidentModelRunner:
             revision=manifest['revision'], slots=slots, descriptors=descriptors, workers=16, schedulers=1, chunk_rows=4,
             layers=48, max_requests=max_requests, ring_capacity=ring_capacity, max_sequence_length=64,
             dense_batching=dense_batching, threshold=8, timeout_us=100, completion_budget=16,
+            all_ops_mode=all_ops_mode, row_batch_rows=row_batch_rows, row_timeout_us=row_timeout_us,
             task_trace=False, scheduling='unchanged FIFO hot records; oldest eligible bin'))
 
         self.progress('load_packed_weights')
@@ -154,14 +169,22 @@ class ResidentModelRunner:
         # Register the dense markers even with batching off, so the four modes
         # retain identical logical graphs and may be compared later.
         self.buffers = qwen_graph.build_graph(self.pk, torch, self.weights, slots, 48,
-            readout=True, chunk_rows=4, dense_markers=True)
+            readout=True, chunk_rows=4, dense_markers=True, joined_attention=joined_attention)
         graph = json.loads(self.pk.generate_task_graph()['json_file'])
         self.pk.set_request_slots(qwen_graph.assign_slots(graph, self.buffers, slots))
         graph = json.loads(self.pk.generate_task_graph()['json_file'])
-        mapping, validation = qwen_graph.validate_graph(graph, slots, 48, readout=True, chunk_rows=4)
+        mapping, validation = qwen_graph.validate_graph(graph, slots, 48, readout=True, chunk_rows=4,
+            joined_attention=joined_attention)
         save(output / 'native_graph.json', graph)
         save(output / 'mapping.json', mapping)
         save(output / 'graph_validation.json', validation)
+        if all_ops_mode is not None:
+            # Name concrete families: final and transformer norms share a type.
+            sys.path.insert(0, str(NAS / 'experiments/all_ops_bins'))
+            from families import configure_families
+            manifest = configure_families(graph, all_ops_mode, 48,
+                                          dense_batching=dense_batching)
+            save(output / 'families.json', manifest)
 
         # Keep the proven finite ContextIO storage/queue bounds. New requests
         # fill these buffers on-device when admitted, not before launch.
@@ -171,10 +194,14 @@ class ResidentModelRunner:
         self.generated_lengths = torch.zeros_like(self.prompt_lengths)
         self.history = torch.full((contexts, 1), -1, dtype=torch.int64, device='cuda')
         self.saved_hidden = torch.empty((contexts, qwen_graph.H), dtype=torch.bfloat16, device='cuda')
-        ordinary, moe = [0] * slots, [0] * slots
+        work_per_slot = [0] * slots
         for row in mapping:
-            (moe if row['operator'] in ('gate_up', 'down') else ordinary)[row['slot']] += 1
-        bound = contexts * max(a + 8 * b for a, b in zip(ordinary, moe))
+            members = (8 if row['operator'] in ('gate_up', 'down') else
+                       4 if joined_attention and row['operator'] == 'attention' else 1)
+            work_per_slot[row['slot']] += members
+        # Bound one item per token/member. Attention bins fan out into separate
+        # CTAs, so their joined logical task charges four items per consumed row.
+        bound = contexts * max(work_per_slot)
         work_capacity = qwen_graph.next_power_of_two(bound + 2)
         control_capacity = qwen_graph.next_power_of_two(2 * contexts + 3)
         save(output / 'queue_capacity_proof.json', dict(max_requests=max_requests,
@@ -185,7 +212,8 @@ class ResidentModelRunner:
         # Replacing that file does not unload the previous Python extension.
         # Keep each configuration at a unique absolute path, while preserving
         # the original compiler API and sharing only read-only GPU weights.
-        with chdir(output), compile_options(output, work_capacity, control_capacity, slots, descriptors):
+        with chdir(output), compile_options(output, work_capacity, control_capacity, slots, descriptors,
+                                                all_ops=all_ops_mode is not None):
             self.pk.compile(context_io=(self.inputs, self.saved_hidden, self.buffers['slot_ids'],
                                         self.buffers['last_hidden']),
                 context_prefill=(self.prompt_lengths, self.generated_lengths), context_chunk_size=4,

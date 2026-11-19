@@ -61,7 +61,8 @@ template <typename T,
           int VPT,
           int NUM_EXPERTS,
           int WARPS_PER_CTA,
-          int BYTES_PER_LDG>
+          int BYTES_PER_LDG,
+          bool INDEXED_ROWS = false>
 __device__ __forceinline__ void topk_softmax_task_impl(
     void *__restrict__ input_ptr, // [num_rows, NUM_EXPERTS]
     bool const *__restrict__ finished,
@@ -77,7 +78,9 @@ __device__ __forceinline__ void topk_softmax_task_impl(
                                                   // experts
     int const start_expert,
     int const end_expert,
-    bool const renormalize) {
+    bool const renormalize,
+    uint32_t const *input_rows = nullptr,
+    uint32_t const *output_rows = nullptr) {
   // Pointers
   T *input = static_cast<T *>(input_ptr);
   float *output = static_cast<float *>(output_ptr);
@@ -88,7 +91,14 @@ __device__ __forceinline__ void topk_softmax_task_impl(
        expert += blockDim.x) {
     if (mpk_routing_indices != nullptr) {
       for (int row = 0; row < num_rows; ++row) {
-        mpk_routing_indices[expert * num_rows + row] = 0;
+        // NAS stores each selected token's ranks contiguously. The default
+        // native path keeps its expert-major routing table unchanged.
+        if constexpr (INDEXED_ROWS) {
+          mpk_routing_indices[size_t(output_rows[row]) * NUM_EXPERTS +
+                              expert - start_expert] = 0;
+        } else {
+          mpk_routing_indices[expert * num_rows + row] = 0;
+        }
       }
     }
     if (mpk_active_expert_ids != nullptr) {
@@ -158,10 +168,14 @@ __device__ __forceinline__ void topk_softmax_task_impl(
     }
     if (thread_row < num_rows) {
 
-      bool const row_is_active = finished ? !finished[thread_row] : true;
+      // The native 16/32-thread subgroup still owns one physical row. Resolve
+      // selected token addresses only after checking thread_row < num_rows.
+      uint32_t const input_row = INDEXED_ROWS ? input_rows[thread_row] : thread_row;
+      uint32_t const output_row = INDEXED_ROWS ? output_rows[thread_row] : thread_row;
+      bool const row_is_active = finished ? !finished[input_row] : true;
 
       // Compute per-thread read pointers
-      T *thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+      T *thread_row_ptr = input + size_t(input_row) * ELTS_PER_ROW;
       int const thread_group_idx = lane_idx % THREADS_PER_ROW;
       int const first_elt_read_by_thread =
           thread_group_idx * (BYTES_PER_LDG / sizeof(T));
@@ -259,7 +273,7 @@ __device__ __forceinline__ void topk_softmax_task_impl(
               expert >= start_expert && expert < end_expert;
           bool const should_process_row = row_is_active && node_uses_expert;
           // (batch, topk) row-major — matches mul_sum_add weight layout.
-          int const out_idx = thread_row * k + k_idx;
+          size_t const out_idx = size_t(output_row) * k + k_idx;
           output[out_idx] = max_val;
           // indices[out_idx] =
           //     should_process_row ? (expert - start_expert) : NUM_EXPERTS;
@@ -269,8 +283,12 @@ __device__ __forceinline__ void topk_softmax_task_impl(
             int const local_expert = expert - start_expert;
             // Write 1-based rank into routing indices; stride by num_rows per
             // expert
-            mpk_routing_indices[local_expert * num_rows + thread_row] =
-                k_idx + 1;
+            if constexpr (INDEXED_ROWS) {
+              mpk_routing_indices[size_t(output_row) * NUM_EXPERTS + local_expert] =
+                  k_idx + 1;
+            } else {
+              mpk_routing_indices[local_expert * num_rows + thread_row] = k_idx + 1;
+            }
             // Sparse mark expert as active; idempotent without atomics
             if (mpk_active_expert_ids != nullptr) {
               mpk_active_expert_ids[local_expert] = local_expert;
@@ -295,7 +313,7 @@ __device__ __forceinline__ void topk_softmax_task_impl(
       if (renormalize && thread_group_idx == 0) {
         float inv = 1.f / row_sum_for_renormalize;
         for (int k_idx = 0; k_idx < k; ++k_idx) {
-          int const out_idx = thread_row * k + k_idx;
+          size_t const out_idx = size_t(output_row) * k + k_idx;
           output[out_idx] = output[out_idx] * inv;
         }
       }

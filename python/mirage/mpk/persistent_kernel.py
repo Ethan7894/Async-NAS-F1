@@ -1527,7 +1527,7 @@ class PersistentKernel:
         *, q_norm: Optional[DTensor] = None, k_norm: Optional[DTensor] = None,
         cos_pos_embed: Optional[DTensor] = None,
         sin_pos_embed: Optional[DTensor] = None, qk_norm_eps: float = 1e-6,
-        chunk_rows_per_task: int = 1,
+        chunk_rows_per_task: int = 1, joined_heads: bool = False,
     ):
         """Bounded GQA with a private 64-token page per slot, D=128.
 
@@ -1543,6 +1543,11 @@ class PersistentKernel:
         chunk_rows_per_task=P uses activations[S*P,F] and caches[S,64,Hkv,D].
         context_prefill appends successive full chunks, then uses one active
         row per decode pass while retaining these capacity-P tensor views.
+
+        joined_heads=True gives each slot one logical task covering all its
+        heads. Binning can select (token, KV-head) members independently, then
+        release the next operation only when that logical task has completed.
+        The default retains the original one-task-per-slot/head graph.
         """
         import math
         import struct
@@ -1597,11 +1602,13 @@ class PersistentKernel:
                 stride *= tensor.dim(axis)
             if tensor.dtype != bfloat16 or tuple(strides) != tuple(expected):
                 raise ValueError("Slot attention requires contiguous BF16 tensor storage")
-        expected_grid = (slots, kv_heads, 1)
+        if not isinstance(joined_heads, bool):
+            raise ValueError("joined_heads must be a bool")
+        expected_grid = (slots, 1 if joined_heads else kv_heads, 1)
         if grid_dim is None:
             grid_dim = expected_grid
         if tuple(grid_dim) != expected_grid or tuple(block_dim) != (256, 1, 1):
-            raise ValueError("Slot attention requires grid=(S,Hkv,1), block=(256,1,1)")
+            raise ValueError(f"Slot attention requires grid={expected_grid}, block=(256,1,1)")
 
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         # Inputs precede outputs. Only activations/caches are partitioned;
@@ -1609,14 +1616,16 @@ class PersistentKernel:
         inputs = [qkv, k_cache, v_cache] + readonly
         outputs = [output, k_cache, v_cache]
         for tensor, head_axis in ((qkv, 1), (k_cache, 2), (v_cache, 2)):
-            tb_graph.new_input(tensor, (0, head_axis, -1), -1, True)
+            tb_graph.new_input(tensor, (0, -1 if joined_heads else head_axis, -1), -1, True)
         for tensor in readonly:
             tb_graph.new_input(tensor, (-1, -1, -1), -1, True)
         for tensor, head_axis in ((output, 1), (k_cache, 2), (v_cache, 2)):
-            tb_graph.new_input(tensor, (0, head_axis, -1), -1, True)
+            tb_graph.new_input(tensor, (0, -1 if joined_heads else head_axis, -1), -1, True)
         self.kn_graph.customized(inputs + outputs, tb_graph)
-        self.kn_graph.register_task(tb_graph, "attention_slot_hopper",
-                                    [int(qk_norm), int(rope), eps_bits])
+        parameters = [int(qk_norm), int(rope), eps_bits]
+        if joined_heads:
+            parameters.append(1)
+        self.kn_graph.register_task(tb_graph, "attention_slot_hopper", parameters)
 
     def paged_attention_layer(
         self,

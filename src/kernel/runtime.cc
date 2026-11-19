@@ -351,6 +351,14 @@ void register_mugraph(
               // the request dimension
               task.task_metadata.request_id = bid.x;
             }
+            // Ordinary joined attention has no selected-member tag. Workers set
+            // kv_idx only on their private descriptor copy for binned members.
+            if (task_type == TASK_ATTENTION_SLOT_HOPPER) {
+              task.task_metadata.kv_idx = 0;
+              // A single-head graph can have the same dimensions in either
+              // mode. Record the actual slot-only registration, not a shape guess.
+              task.task_metadata.merge_task_offset = input_ops[0]->input_map.y == -1;
+            }
             // Argmax partial tasks: grid_dim.x partitions the vocab dimension
             if (task_type == TASK_ARGMAX_PARTIAL ||
                 task_type == TASK_ARGMAX_PARTIAL_SM100 ||

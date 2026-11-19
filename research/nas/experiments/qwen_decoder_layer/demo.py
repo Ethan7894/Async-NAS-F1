@@ -58,7 +58,7 @@ def assign_slots(graph, buffers, slots):
     return result
 
 
-def validate_graph(graph, slots, layers, readout=False, chunk_rows=1):
+def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_attention=False):
     """Check native layer edges and the optional slot-local readout terminal."""
     data, families = graph['all_data'], graph['resident_tasks']
     stages = ['embedded'] + [f'layer{layer}_{stage}' for layer in range(layers) for stage in STAGES]
@@ -68,7 +68,8 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1):
         stages += list(READOUT_STAGES)
     extra = (len(READOUT_STAGES) + (chunk_rows > 1)) if readout else 0
     assert len(families) == 1 + layers * len(STAGES) + extra
-    assert len(data) == slots * (1 + layers * (len(STAGES) + KV_HEADS - 1) + extra)
+    attention_data_per_slot = 1 if joined_attention else KV_HEADS
+    assert len(data) == slots * (1 + layers * (len(STAGES) + attention_data_per_slot - 1) + extra)
     assert graph['num_request_slots'] == slots
     tasks = {task['data_id']: index for index, task in enumerate(graph['all_tasks'])
              if 0 <= task['data_id'] < len(data)}
@@ -96,14 +97,15 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1):
             if operator == 'attention':
                 assert len(node['inputs']) == 7 and len(node['outputs']) == 3
                 assert node['inputs'][1:3] == node['outputs'][1:3]
-                assert node['inputs'][0]['dims'] == [chunk_rows, (Q_PER_KV + 2) * HEAD_DIM]
-                assert node['outputs'][0]['dims'] == [chunk_rows, Q_PER_KV * HEAD_DIM]
-                assert node['inputs'][1]['dims'] == [1, 64, 1, HEAD_DIM]
+                view_heads = KV_HEADS if joined_attention else 1
+                assert node['inputs'][0]['dims'] == [chunk_rows, view_heads * (Q_PER_KV + 2) * HEAD_DIM]
+                assert node['outputs'][0]['dims'] == [chunk_rows, view_heads * Q_PER_KV * HEAD_DIM]
+                assert node['inputs'][1]['dims'] == [1, 64, view_heads, HEAD_DIM]
                 assert node['inputs'][1]['base_ptr'] == f'layer{layer}_k_cache'
                 assert node['inputs'][2]['base_ptr'] == f'layer{layer}_v_cache'
                 row_bytes = chunk_rows * KV_HEADS * Q_PER_KV * HEAD_DIM * 2
                 head = (node['outputs'][0]['offset'] % row_bytes) // (Q_PER_KV * HEAD_DIM * 2)
-                label += f' / KV head {head}'
+                label += ' / joined heads' if joined_attention else f' / KV head {head}'
                 assert all(view['offset'] == 0 for view in node['inputs'][3:])
             if operator in ('attention_residual', 'final'):
                 assert len(node['inputs']) == 2 and len(node['outputs']) == 1
@@ -120,7 +122,7 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1):
                 task_type=families[node['resident_task_id']]['task_type']))
         assert set(groups) == set(stages)
         for name in stages:
-            assert len(groups[name]) == (KV_HEADS if name.endswith('_attention') else 1)
+            assert len(groups[name]) == (attention_data_per_slot if name.endswith('_attention') else 1)
         assert desc['first_data_ids'] == groups['embedded']
         terminal = 'predicted_tokens' if readout else f'layer{layers-1}_final'
         assert desc['terminal_data_ids'] == groups[terminal]
@@ -154,7 +156,8 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1):
             views = [node['inputs'][1] for node in data if node['outputs'][0]['base_ptr'] == name]
             assert views and all(view == views[0] for view in views), 'Readout weights must be shared'
     return mapping, dict(layers=layers, readout=readout, resident_families=len(families), compute_data_ids=len(data),
-        edges=len(edges), independent_slots=True, attention_tasks=layers * slots * KV_HEADS,
+        edges=len(edges), independent_slots=True, attention_tasks=layers * slots * attention_data_per_slot,
+        joined_attention=joined_attention, attention_members_per_slot=chunk_rows * KV_HEADS,
         roots=roots, terminals=terminals, residual_adds=2 * layers * slots,
         logical_moe_nodes=2 * layers * slots, branches_per_logical_moe=TOP_K,
         prefill_members_per_logical_moe=chunk_rows * TOP_K, chunk_rows=chunk_rows,
@@ -195,7 +198,7 @@ def compile_options(args, out, capture_io, trace):
 
 
 def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1,
-                *, dense_markers=False):
+                *, dense_markers=False, joined_attention=False):
     """Append one complete layer; x is the previous layer's actual output."""
     tag = f'layer{layer_id}_'
     grid, block = (slots, 1, 1), (256, 1, 1)
@@ -231,7 +234,7 @@ def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1,
     pk.attention_slot_layer(qkv, k_cache, v_cache, attention,
         q_norm=weight('q_norm'), k_norm=weight('k_norm'),
         cos_pos_embed=weight('cos'), sin_pos_embed=weight('sin'), qk_norm_eps=1e-6,
-        chunk_rows_per_task=chunk_rows)
+        chunk_rows_per_task=chunk_rows, joined_heads=joined_attention)
     projected = work('projected', (H,))
     linear(attention, weight('wo'), projected, batch_kind='attention_projection')
     h = work('attention_residual', (H,))
@@ -291,7 +294,7 @@ def build_readout(pk, torch, x, weights, slots, buffers):
 
 
 def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1,
-                *, dense_markers=False):
+                *, dense_markers=False, joined_attention=False):
     """Embed once, then connect all layers inside the same slot epoch."""
     buffers = {}
     slot_ids = torch.empty((slots, chunk_rows), device='cuda', dtype=torch.int64)
@@ -303,7 +306,8 @@ def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1,
         grid_dim=(1, slots, 1), block_dim=(256, 1, 1), input_source=1)
     for layer_id in range(layers):
         x = build_layer(pk, torch, x, weights['layers'][layer_id], slots, layer_id, buffers,
-                        chunk_rows=chunk_rows, dense_markers=dense_markers)
+                        chunk_rows=chunk_rows, dense_markers=dense_markers,
+                        joined_attention=joined_attention)
     if readout and chunk_rows > 1:
         # One prediction per pass: choose the final valid row, not every prompt
         # token. The existing runtime ignores intermediate-chunk predictions.
