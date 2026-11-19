@@ -194,7 +194,8 @@ def compile_options(args, out, capture_io, trace):
         module.get_compile_command = original
 
 
-def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1):
+def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1,
+                *, dense_markers=False):
     """Append one complete layer; x is the previous layer's actual output."""
     tag = f'layer{layer_id}_'
     grid, block = (slots, 1, 1), (256, 1, 1)
@@ -210,9 +211,10 @@ def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1):
     def weight(name):
         return pk.attach_input(weights[name], name=tag + name + '_weight')
 
-    def linear(x, w, y):
+    def linear(x, w, y, batch_kind=None):
         pk.linear_layer(x, w, y, grid_dim=grid, block_dim=block,
-                        chunk_rows_per_task=chunk_rows)
+                        chunk_rows_per_task=chunk_rows,
+                        batch_kind=batch_kind if dense_markers else None)
 
     def add(x, residual, y):
         pk.elementwise_add_layer(x, residual, y, grid_dim=grid, block_dim=block)
@@ -221,7 +223,8 @@ def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1):
     normalized = work('input_norm', (H,))
     pk.rmsnorm_layer(x, weight('input_norm'), normalized, grid_dim=grid, block_dim=block)
     qkv = work('qkv', (KV_HEADS * (Q_PER_KV + 2) * HEAD_DIM,))
-    linear(normalized, weight('qkv'), qkv)
+    # Marking changes dispatch eligibility, not graph edges or chunk ownership.
+    linear(normalized, weight('qkv'), qkv, batch_kind='qkv')
     k_cache = work('k_cache', (64, KV_HEADS, HEAD_DIM))
     v_cache = work('v_cache', (64, KV_HEADS, HEAD_DIM))
     attention = work('attention', (KV_HEADS * Q_PER_KV * HEAD_DIM,))
@@ -230,7 +233,7 @@ def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1):
         cos_pos_embed=weight('cos'), sin_pos_embed=weight('sin'), qk_norm_eps=1e-6,
         chunk_rows_per_task=chunk_rows)
     projected = work('projected', (H,))
-    linear(attention, weight('wo'), projected)
+    linear(attention, weight('wo'), projected, batch_kind='attention_projection')
     h = work('attention_residual', (H,))
     add(projected, x, h)
 
@@ -287,7 +290,8 @@ def build_readout(pk, torch, x, weights, slots, buffers):
     return prediction
 
 
-def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1):
+def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1,
+                *, dense_markers=False):
     """Embed once, then connect all layers inside the same slot epoch."""
     buffers = {}
     slot_ids = torch.empty((slots, chunk_rows), device='cuda', dtype=torch.int64)
@@ -299,7 +303,7 @@ def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1):
         grid_dim=(1, slots, 1), block_dim=(256, 1, 1), input_source=1)
     for layer_id in range(layers):
         x = build_layer(pk, torch, x, weights['layers'][layer_id], slots, layer_id, buffers,
-                        chunk_rows=chunk_rows)
+                        chunk_rows=chunk_rows, dense_markers=dense_markers)
     if readout and chunk_rows > 1:
         # One prediction per pass: choose the final valid row, not every prompt
         # token. The existing runtime ignores intermediate-chunk predictions.

@@ -185,7 +185,8 @@ __device__ __forceinline__ void experimental_moe_ready(
                                      : op.num_branches == 1u);
   // One unfinished batched logical operation owns this slot. active_data is an
   // optional guard; remaining_branches counts token/branch members and needs
-  // no worker atomics. Dense batching remains a legacy one-token operation.
+  // no worker atomics. Dense contributes one member per active token; MoE
+  // contributes R. Both release the same whole-chunk DataId only at zero.
   auto &pending = state.pending[slot];
   require_request_slot_invariant(state.remaining_branches[slot] == 0u &&
       state.active_data[slot] == DATA_INVALID_ID && pending.pending_mask == 0u);
@@ -193,7 +194,6 @@ __device__ __forceinline__ void experimental_moe_ready(
   require_request_slot_invariant(epoch == cohort_epoch && cohort_epoch != 0u &&
       ready_count[op_id] < EXPERIMENTAL_MOE_STATE_SLOTS);
 #endif
-  require_request_slot_invariant(moe || EXPERIMENTAL_MOE_CHUNK_ROWS == 1u);
   uint32_t experts[EXPERIMENTAL_MOE_CHUNK_ROWS][EXPERIMENTAL_MOE_TOP_K];
   for (uint32_t token = 0; token < EXPERIMENTAL_MOE_CHUNK_ROWS; ++token) {
     for (uint32_t branch = 0; branch < EXPERIMENTAL_MOE_TOP_K; ++branch) {
@@ -220,6 +220,9 @@ __device__ __forceinline__ void experimental_moe_ready(
         experts[token][branch] = expert;
       }
     } else {
+      // All rows of this dense operation/layer share expert-zero's FIFO.
+      // token identifies a prefill row or the sole active decode row, so the
+      // selector and immutable descriptor need no separate prefill policy.
       require_request_slot_invariant(op.num_experts == 1u);
       experts[token][0] = 0u;
     }
@@ -596,12 +599,12 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
               op.output, batch.input_rows, batch.count, batch.output_rows);
           break;
         case EXPERIMENTAL_BATCH_QKV:
-          nas_moe_probe::dense_linear<EXPERIMENTAL_MOE_H, 3 * EXPERIMENTAL_MOE_H / 2>(
+          nas_moe_probe::dense_linear<EXPERIMENTAL_DENSE_QKV_K, EXPERIMENTAL_DENSE_QKV_N>(
               op.weight_map, op.input, batch.routing, batch.mask,
               op.output, batch.input_rows, batch.count, batch.output_rows);
           break;
         case EXPERIMENTAL_BATCH_WO:
-          nas_moe_probe::dense_linear<EXPERIMENTAL_MOE_H, EXPERIMENTAL_MOE_H>(
+          nas_moe_probe::dense_linear<EXPERIMENTAL_DENSE_WO_K, EXPERIMENTAL_DENSE_WO_N>(
               op.weight_map, op.input, batch.routing, batch.mask,
               op.output, batch.input_rows, batch.count, batch.output_rows);
           break;

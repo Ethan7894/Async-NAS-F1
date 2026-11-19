@@ -214,6 +214,13 @@ int main() {
       for (uint32_t b=0; b<R; ++b)
         step({APPEND,(slot*P+t)*R+b,op*128+(expert_base+b)%128,now});
   };
+  auto append_dense = [&](uint32_t slot,uint32_t op,uint32_t rows) {
+    assert(op%4>=2 && f.pending[slot].pending_mask==0);
+    // Dense uses branch zero for EVERY active token, not just token zero.
+    // Capacity-based member IDs leave inactive decode rows untouched.
+    for (uint32_t t=0; t<rows; ++t)
+      step({APPEND,(slot*P+t)*R,op*128,now});
+  };
   step({SELECT,0,0,now}); // Empty and before/exactly at the deadline.
   step({APPEND,0,7,now});
   step({SELECT,0,0,now+999}); assert(f.selected.op_id==-1);
@@ -230,6 +237,28 @@ int main() {
     step({SELECT,0,0,now+1000}); same(before,f.selected); // Read-only peek.
     step({COMMIT,0,0,0}); check();
   }
+  if (P==4) {
+    // Three full chunks plus two decode rows leave two places in a 16-row
+    // descriptor. The next slot's four-row chunk must therefore split 2+2.
+    // All eighteen rows share one dense operation/expert-zero bin.
+    now+=2000;
+    for (uint32_t s=0; s<3; ++s) append_dense(s,2,4);
+    append_dense(3,2,1);
+    append_dense(4,2,1);
+    append_dense(5,2,4);
+    step({SELECT,0,0,now});
+    assert(f.selected.op_id==2 && f.selected.expert==0 &&
+           f.selected.group_count==18 && f.selected.count==16);
+    assert(f.selected.slots[14]==5 && f.selected.tokens[14]==0 &&
+           f.selected.slots[15]==5 && f.selected.tokens[15]==1);
+    step({COMMIT,0,0,0}); check();
+    assert(f.pending[5].pending_mask==((1u<<(2*R))|(1u<<(3*R))));
+    step({SELECT,0,0,now}); assert(f.selected.op_id==-1); // Two < threshold 3.
+    step({SELECT,0,0,now+1000});
+    assert(f.selected.count==2 && f.selected.reason==2 &&
+           f.selected.tokens[0]==2 && f.selected.tokens[1]==3);
+    step({COMMIT,0,0,0}); check();
+  }
   // Repeated epochs mix operations/layers, dense expert-zero identities, full
   // prefill and one-row decode, and reset while links still contain old state.
   std::mt19937 rng(5271);
@@ -239,7 +268,7 @@ int main() {
     if (f.pending[slot].pending_mask==0) {
       uint32_t op=rng()%OPS;
       if (op%4<2) append_slot(slot,op,(rng()%2)?P:1,rng()%128);
-      else step({APPEND,slot*P*R,op*128,now});
+      else append_dense(slot,op,(rng()%2)?P:1);
     }
     step({SELECT,0,0,now});
     if (f.selected.op_id>=0) step({COMMIT,0,0,0});

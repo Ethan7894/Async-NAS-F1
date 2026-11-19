@@ -106,6 +106,34 @@ constexpr uint32_t EXPERIMENTAL_MOE_H = NAS_MOE_H;
 #define NAS_MOE_I 256
 #endif
 constexpr uint32_t EXPERIMENTAL_MOE_I = NAS_MOE_I;
+
+// Marked linear operators provide their actual K/N dimensions at compilation.
+// QKV and W_O need not be square or have the same input width: for Qwen3 they
+// are 2048 -> 5120 and 4096 -> 2048. Keep the old toy defaults for unmarked
+// graphs and standalone selector tests, which do not execute dense projections.
+#ifndef NAS_DENSE_QKV_K
+#define NAS_DENSE_QKV_K NAS_MOE_H
+#endif
+#ifndef NAS_DENSE_QKV_N
+#define NAS_DENSE_QKV_N (3 * NAS_MOE_H / 2)
+#endif
+#ifndef NAS_DENSE_WO_K
+#define NAS_DENSE_WO_K NAS_MOE_H
+#endif
+#ifndef NAS_DENSE_WO_N
+#define NAS_DENSE_WO_N NAS_MOE_H
+#endif
+constexpr uint32_t EXPERIMENTAL_DENSE_QKV_K = NAS_DENSE_QKV_K;
+constexpr uint32_t EXPERIMENTAL_DENSE_QKV_N = NAS_DENSE_QKV_N;
+constexpr uint32_t EXPERIMENTAL_DENSE_WO_K = NAS_DENSE_WO_K;
+constexpr uint32_t EXPERIMENTAL_DENSE_WO_N = NAS_DENSE_WO_N;
+static_assert(EXPERIMENTAL_DENSE_QKV_K > 0 && EXPERIMENTAL_DENSE_QKV_N > 0 &&
+                  EXPERIMENTAL_DENSE_WO_K > 0 && EXPERIMENTAL_DENSE_WO_N > 0 &&
+                  EXPERIMENTAL_DENSE_QKV_K % 64 == 0 &&
+                  EXPERIMENTAL_DENSE_QKV_N % 64 == 0 &&
+                  EXPERIMENTAL_DENSE_WO_K % 64 == 0 &&
+                  EXPERIMENTAL_DENSE_WO_N % 64 == 0,
+              "Compact dense projections require positive 64-aligned K/N");
 constexpr uint32_t EXPERIMENTAL_MOE_ITEM_TAG = 0x80000000u;
 
 // A transient selector row, reconstructed from its slot; never stored in state.
@@ -150,7 +178,8 @@ struct alignas(16) ExperimentalMoeBatch {
   ExperimentalMoeMember members[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   // Compact physical rows gather/scatter independently. Let t=slot*P+token:
   // W13 reads t and writes t*R+branch; W2 reads/writes t*R+branch.
-  // Legacy dense batching is P=1 and uses the slot row for both.
+  // Dense QKV/W_O reads and writes t, with branch=0. This lets a descriptor
+  // mix prefill rows and decode rows without moving their activation buffers.
   alignas(16) uint32_t input_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) uint32_t output_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   // Expert-major membership. Only mask[0..expert_count) rows are read by the
@@ -241,7 +270,8 @@ struct ExperimentalMoeState {
   // to enforce the one-unfinished-operation assumption. Clear active BEFORE
   // complete_logical, because that call may immediately ready another operation.
   uint32_t active_data[EXPERIMENTAL_MOE_STATE_SLOTS];
-  // op_id identifies both layer and kind. Legacy dense uses token/branch zero.
+  // op_id identifies both layer and kind. Dense uses branch zero for each
+  // active token; MoE may use all R branches. A decode pass uses only token 0.
   ExperimentalMoePendingSlot pending[EXPERIMENTAL_MOE_STATE_SLOTS];
   // Single-controller storage stays off the thread-local stack. FIFO bins are
   // persistent readiness state. Histogram/legacy instead rebuild scratch on

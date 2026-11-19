@@ -23,6 +23,9 @@ ulimit -c 0
 TASK_OUTPUT="$TASK_SESSION/results/job_${SLURM_JOB_ID}"
 mkdir -p "$TASK_SESSION/results"
 mkdir "$TASK_OUTPUT"
+TASK_DENSE_ARGS=()
+TASK_MODEL_TIMEOUT=2040
+TASK_MODEL_BUDGET=2000
 case "${1:-compare}" in
   compare) TASK_VARIANTS=(control_fifo control_fifo_cached_unchecked
                          diagnostic_fifo diagnostic_fifo_cached diagnostic_fifo_cached_unchecked)
@@ -32,7 +35,15 @@ case "${1:-compare}" in
   hot) TASK_VARIANTS=(control_fifo_cached_unchecked control_fifo_hot
                      diagnostic_fifo_cached_unchecked diagnostic_fifo_hot)
        TASK_REPLAYS=(fast hot) ;;
-  *) echo 'Expected compare, baseline, or hot' >&2; exit 2 ;;
+  dense) TASK_VARIANTS=(control_fifo_hot diagnostic_fifo_hot)
+         TASK_REPLAYS=(hot)
+         TASK_DENSE_ARGS=(--dense-markers --dense-modes none qkv wo both
+                          --dense-batch-rows "${NAS_DENSE_BATCH_ROWS:-8}"
+                          --dense-timeout-us "${NAS_DENSE_TIMEOUT_US:-100}")
+         TASK_MODEL_TIMEOUT=1920
+         TASK_MODEL_BUDGET=1880
+         : "${NAS_PACKED_WEIGHTS:?The dense comparison requires the validated packed cache}" ;;
+  *) echo 'Expected compare, baseline, hot, or dense' >&2; exit 2 ;;
 esac
 # Omit this variable to retain the original loader. A supplied cache must be
 # complete; the Python harness also checks its checkpoint identity and bytes.
@@ -46,10 +57,17 @@ for TASK_REPLAY in "${TASK_REPLAYS[@]}"; do
   srun --ntasks=1 timeout --signal=TERM --kill-after=10s 60 \
     "$TASK_SESSION/.build/fifo_gpu_${TASK_REPLAY}" > "$TASK_OUTPUT/fifo_gpu_${TASK_REPLAY}.log" 2>&1
 done
-srun --ntasks=1 timeout --signal=TERM --kill-after=30s 2040 \
+if [[ "${1:-compare}" == dense ]]; then
+  srun --ntasks=1 timeout --signal=TERM --kill-after=10s 120 \
+    "$TASK_PYTHON" -B -u "$TASK_SESSION/tests/test_dense_batches.py" \
+    --library "$TASK_SESSION/.build/dense_batches/dense_batches.so" \
+    > "$TASK_OUTPUT/dense_kernel.log" 2>&1
+fi
+srun --ntasks=1 timeout --signal=TERM --kill-after=30s "$TASK_MODEL_TIMEOUT" \
   "$TASK_PYTHON" -B -u "$TASK_SESSION/measurement/measure.py" \
   --workload "$NAS_WORKLOAD" --hf-reference "$NAS_HF_REFERENCE" \
   --baseline-outputs "$NAS_BASELINE_OUTPUTS" \
   "${TASK_LOADING_ARGS[@]}" \
+  "${TASK_DENSE_ARGS[@]}" \
   --variants "${TASK_VARIANTS[@]}" --completion-budget 16 \
-  --output "$TASK_OUTPUT/measurement" --budget-seconds 2000
+  --output "$TASK_OUTPUT/measurement" --budget-seconds "$TASK_MODEL_BUDGET"

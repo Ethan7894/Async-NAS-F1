@@ -1232,13 +1232,15 @@ static SlotRestartPlan make_slot_restart_plan(
     // processes R independent rows, and the sum combines them only after W2.
     joined_moe_task = config.experimental_moe != nullptr &&
         (type == TASK_SILU_MUL || type == TASK_MOE_WEIGHTED_SUM);
-    if (experimental_moe &&
-        (type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2)) {
+    if (experimental_moe) {
       // Native prefill's 64*N bound already counts all consumed token rows.
-      // Charge R members per row, even if each gets its own physical batch.
-      // Legacy fixed chunks are bounded by graph passes, so still charge P*R.
+      // Charge one member per dense row and R per MoE row, even if each gets
+      // its own descriptor. Legacy fixed chunks count passes, so also charge
+      // their P rows. Disabled dense bins use one ordinary task and remain
+      // safely below this conservative bound.
+      bool moe = type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2;
       physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
-          EXPERIMENTAL_MOE_TOP_K;
+          (moe ? EXPERIMENTAL_MOE_TOP_K : 1u);
     }
 #endif
     // Residual and argmax views are checked by validate_context_io_bindings.

@@ -532,6 +532,7 @@ class PersistentKernel:
     ):
         self.__finalized__ = False
         self._is_compiled = False
+        self._compile_command = None
         self.test_mode = test_mode
         self.do_sample = do_sample
         self.temperature = temperature
@@ -556,6 +557,9 @@ class PersistentKernel:
         if task_graph_mode not in {"legacy_event", "resident_data"}:
             raise ValueError(f"Unsupported task graph mode: {task_graph_mode}")
         self.task_graph_mode = task_graph_mode
+        # Dense batching specializes one (K, N) geometry per projection kind.
+        # Empty kinds keep the runtime's default geometry for older callers.
+        self._dense_projection_shapes = {}
         self._data_slot_ids = None
         self._context_io = None  # Keep caller-owned CUDA buffers alive through finalize().
         self._context_autoregressive = None
@@ -2870,13 +2874,14 @@ class PersistentKernel:
         This first version accepts contiguous BF16 tensors, K divisible by 128,
         and N divisible by 64. The default still shards output features.
 
-        batch_kind marks a row projection for optional runtime batching:
+        batch_kind marks a row or chunk projection for optional runtime batching:
         "qkv" or "attention_projection". Both markers retain the same real
-        row-linear kernel when batching is disabled. They do not alter edges.
+        linear kernel when batching is disabled. They do not alter edges.
+        All marked projections of one kind must use the same (K, N) shape.
 
         chunk_rows_per_task=P instead gives each task P contiguous rows with
         grid=(rows/P,1,1). It compiles the real P-row TMA view, not shifted
-        pointers to a one-row kernel. Experimental dense bins remain one-row.
+        pointers to a one-row kernel. Markers keep this same task ownership.
         """
         row_partitioned = one_row_per_task or chunk_rows_per_task is not None
         rows_per_task = 1 if chunk_rows_per_task is None else chunk_rows_per_task
@@ -2885,14 +2890,12 @@ class PersistentKernel:
                 raise ValueError("Choose one_row_per_task or chunk_rows_per_task, not both")
             if self.task_graph_mode != "resident_data":
                 raise ValueError("Chunk linear requires resident_data")
-            if batch_kind is not None:
-                raise ValueError("Experimental dense bins are not enabled for chunk linear")
         if batch_kind not in (None, "qkv", "attention_projection"):
             raise ValueError("batch_kind must be None, 'qkv', or 'attention_projection'")
         if batch_kind is not None and self.task_graph_mode != "resident_data":
             raise ValueError("Projection batching markers require resident_data")
-        if batch_kind is not None and not one_row_per_task:
-            raise ValueError("Projection batching markers require one_row_per_task=True")
+        if batch_kind is not None and not row_partitioned:
+            raise ValueError("Projection batching markers require one_row_per_task or chunk_rows_per_task")
         if row_partitioned and bias is not None:
             raise ValueError("One-row Hopper linear does not support bias")
         # Currently assume that input/output
@@ -2914,6 +2917,14 @@ class PersistentKernel:
                 _, strides = self.kn_graph.cygraph.get_input_dtensor_shape_and_stride(tensor)
                 if tensor.dtype != bfloat16 or tuple(strides) != (tensor.dim(1), 1):
                     raise ValueError("One-row linear requires contiguous BF16 tensors")
+        if batch_kind is not None:
+            shape = (input.dim(1), output.dim(1))
+            previous = self._dense_projection_shapes.get(batch_kind)
+            if previous is not None and previous != shape:
+                raise ValueError(
+                    f"Marked {batch_kind} projections must share (K, N): "
+                    f"expected {previous}, got {shape}")
+            self._dense_projection_shapes[batch_kind] = shape
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         tb_graph.new_input(input, (0, -1, -1) if row_partitioned else (-1, -1, -1), 1, True)
         tb_graph.new_input(weight, (-1, -1, -1) if row_partitioned else (0, -1, -1), 1, True)
@@ -4206,8 +4217,15 @@ class PersistentKernel:
             test_mode=self.test_mode,
         )
         cc_cmd.append(f"-DNAS_PREFILL_CHUNK_ROWS={self._context_chunk_size}")
+        # Derive dense geometry from the graph; model builders only mark kinds.
+        for kind, prefix in (("qkv", "NAS_DENSE_QKV"),
+                             ("attention_projection", "NAS_DENSE_WO")):
+            if kind in self._dense_projection_shapes:
+                k, n = self._dense_projection_shapes[kind]
+                cc_cmd.extend((f"-D{prefix}_K={k}", f"-D{prefix}_N={n}"))
         print("Compiling megakernel using the following command line:")
         print(cc_cmd)
+        self._compile_command = list(cc_cmd)
         subprocess.check_call(cc_cmd)
         
         # Copy .so to output_dir if specified

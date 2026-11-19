@@ -101,6 +101,8 @@ def analyze_lifecycle(directory, workload, history, lengths):
     report=dict(passed=all(r['passed'] for r in requests),requests=requests,statistics=stats,
         device_span_s=(end-start)/1e9,generated_tokens=int(lengths.sum()),
         completed_graph_passes=len(pass_rows),consumed_rows=sum(r['consumed_rows'] for r in requests),
+        prefill_rows=sum(r['prompt_length'] for r in requests),
+        decode_rows=sum(r['decode_passes'] for r in requests),
         timestamp_source='GPU %globaltimer, nanoseconds; token becomes saved/visible in device output storage',
         tpot_definition='(last saved token time - first saved token time)/(generated_length - 1); EOS included')
     save(directory/'latency.json',report)
@@ -126,7 +128,132 @@ def concurrency(records,start,end):
         no_recorded_compute_s=float(seconds[0]),at_least_one_task_s=float(seconds[1:].sum()))
 
 
-def analyze_diagnostic(directory,mapping,invocation, selector_policy=None):
+OPERATIONS = ((0, 'W13', 'gate_up', 8), (1, 'W2', 'down', 8),
+              (2, 'QKV', 'qkv', 1), (3, 'W_O', 'projected', 1))
+
+
+def analyze_work(records, mapping, lifecycle, dense_mode):
+    """Count logical row work independently of physical batch formation."""
+    assert dense_mode in ('none', 'qkv', 'wo', 'both')
+    enabled = {'gate_up', 'down'}
+    if dense_mode in ('qkv', 'both'):
+        enabled.add('qkv')
+    if dense_mode in ('wo', 'both'):
+        enabled.add('projected')
+    slot_passes = np.zeros(16, dtype=np.int64)
+    slot_rows = np.zeros(16, dtype=np.int64)
+    slot_prefill = np.zeros(16, dtype=np.int64)
+    for request in lifecycle['requests']:
+        slot = request['slot']
+        slot_passes[slot] += request['graph_passes']
+        slot_rows[slot] += request['consumed_rows']
+        slot_prefill[slot] += request['prompt_length']
+    ordinary = records[records[:, 5] == 0]
+    batched = records[records[:, 5] == 1]
+    nodes = {node['data']: node for node in mapping}
+    valid_ids = all(int(row[6]) in nodes for row in ordinary)
+    checks = dict(task_kinds_valid=bool(np.isin(records[:, 5], (0, 1)).all()),
+        ordinary_data_ids_valid=valid_ids,
+        row_counts_valid=bool(((records[:, 8] > 0) & (records[:, 9] >= 0) &
+                              (records[:, 9] <= records[:, 8])).all()),
+        batch_capacity_respected=bool((batched[:, 8] <= 16).all()),
+        ordinary_active_row_shapes=bool((np.isin(ordinary[:, 8], (1, 4)) &
+            (ordinary[:, 9] == np.where(ordinary[:, 8] == 4, 4, 0))).all()),
+        ordinary_slot_ownership=valid_ids and all(
+            int(row[11]) == nodes[int(row[6])]['slot'] for row in ordinary))
+    observed = np.zeros(len(mapping), dtype=np.int64)
+    observed_rows = np.zeros_like(observed)
+    observed_prefill = np.zeros_like(observed)
+    expected = np.zeros_like(observed)
+    expected_rows = np.zeros_like(observed)
+    expected_prefill = np.zeros_like(observed)
+    assert sorted(nodes) == list(range(len(mapping)))
+    for row in ordinary:
+        data = int(row[6])
+        if data in nodes:
+            observed[data] += 1
+            observed_rows[data] += row[8]
+            observed_prefill[data] += row[9]
+    for node in mapping:
+        if node['operator'] not in enabled:
+            data, slot = node['data'], node['slot']
+            expected[data] = slot_passes[slot]
+            expected_rows[data] = slot_rows[slot]
+            expected_prefill[data] = slot_prefill[slot]
+    checks['ordinary_execution_counts_exact'] = valid_ids and np.array_equal(observed, expected)
+    checks['ordinary_active_rows_exact'] = np.array_equal(observed_rows, expected_rows)
+    checks['ordinary_prefill_rows_exact'] = np.array_equal(observed_prefill, expected_prefill)
+    layers = sorted({node['layer'] for node in mapping if node['operator'] == 'gate_up'})
+    valid_ops = {4*layer + kind for layer in layers for kind, _, _, _ in OPERATIONS}
+    checks['batch_operator_ids_valid'] = all(int(row[6]) in valid_ops for row in batched)
+    rows = []
+    for kind, label, operator, branches in OPERATIONS:
+        selected = batched[batched[:, 6] % 4 == kind]
+        is_batched = operator in enabled
+        # Check each layer as well as the total. Moving work from one layer to
+        # another must not pass just because the global row sum is unchanged.
+        exact = prefill_exact = True
+        for layer in layers:
+            layer_rows = selected[selected[:, 6] == 4*layer + kind]
+            exact &= int(layer_rows[:, 8].sum()) == (int(slot_rows.sum())*branches if is_batched else 0)
+            prefill_exact &= int(layer_rows[:, 9].sum()) == (int(slot_prefill.sum())*branches if is_batched else 0)
+        checks[label+'_branch_rows_exact'] = bool(exact)
+        checks[label+'_prefill_rows_exact'] = bool(prefill_exact)
+        ordinary_ids = [node['data'] for node in mapping if node['operator'] == operator]
+        native = ordinary[np.isin(ordinary[:, 6], ordinary_ids)]
+        useful = int(native[:, 8].sum() + selected[:, 8].sum())
+        prefill = int(native[:, 9].sum() + selected[:, 9].sum())
+        rows.append(dict(operation=label, operator=operator, branches_per_token=branches,
+            batching_enabled=is_batched, ordinary_tasks=len(native), batched_tasks=len(selected),
+            useful_rows=useful, prefill_rows=prefill, decode_rows=useful-prefill,
+            expected_useful_rows=int(slot_rows.sum())*len(layers)*branches,
+            expected_prefill_rows=int(slot_prefill.sum())*len(layers)*branches,
+            mixed_phase_descriptors=int(((selected[:, 9] > 0) &
+                                         (selected[:, 9] < selected[:, 8])).sum())))
+    return dict(passed=all(checks.values()), checks=checks, rows=rows,
+        consumed_rows=int(slot_rows.sum()), prefill_rows=int(slot_prefill.sum()),
+        decode_rows=int((slot_rows-slot_prefill).sum()), graph_passes=int(slot_passes.sum()))
+
+
+def operator_timings(records, mapping):
+    """Useful rows count active output rows; worker time stays per descriptor."""
+    names = {row['data']: row['operator'] for row in mapping}
+    kinds = {kind: operator for kind, _, operator, _ in OPERATIONS}
+    grouped = {}
+    for record in records:
+        operator = kinds[int(record[6]) % 4] if record[5] else names[int(record[6])]
+        grouped.setdefault(operator, []).append(record)
+    rows = []
+    for name, values in grouped.items():
+        a = np.asarray(values)
+        duration = (a[:, 1]-a[:, 0]).astype(float)/1e6
+        single_output = name in ('last_hidden', 'readout_norm', 'readout_logits', 'predicted_tokens')
+        useful = np.ones(len(a), dtype=np.int64) if single_output else a[:, 8]
+        prefill = (a[:, 9] > 0).astype(np.int64) if single_output else a[:, 9]
+        prefill_only = (a[:, 9] > 0) & (a[:, 8] == a[:, 9])
+        decode_only = a[:, 9] == 0
+        mixed = (a[:, 9] > 0) & (a[:, 9] < a[:, 8])
+        row = dict(operator=name, tasks=len(a), ordinary_tasks=int((a[:, 5] == 0).sum()),
+            batched_tasks=int((a[:, 5] == 1).sum()), worker_seconds=float(duration.sum()/1000),
+            mean_ms=float(duration.mean()), p50_ms=float(np.percentile(duration, 50)),
+            p95_ms=float(np.percentile(duration, 95)), max_ms=float(duration.max()),
+            mean_enqueue_to_start_ms=float(((a[:, 0]-a[:, 2])/1e6).mean()),
+            mean_done_to_handler_ms=float(((a[:, 3]-a[:, 1])/1e6).mean()),
+            mean_handler_ms=float(((a[:, 4]-a[:, 3])/1e6).mean()),
+            useful_rows=int(useful.sum()), prefill_rows=int(prefill.sum()),
+            decode_rows=int((useful-prefill).sum()), mean_useful_output_rows=float(useful.mean()),
+            mean_slot_active_rows=None if bool(a[0, 5]) else float(a[:, 8].mean()),
+            prefill_only_tasks=int(prefill_only.sum()), decode_only_tasks=int(decode_only.sum()),
+            mixed_phase_tasks=int(mixed.sum()),
+            mixed_phase_descriptors=int((mixed & (a[:, 5] == 1)).sum()))
+        for phase, mask in (('prefill', prefill_only), ('decode', decode_only), ('mixed', mixed)):
+            row[phase+'_worker_seconds'] = float(duration[mask].sum()/1000)
+            row[phase+'_mean_ms'] = None if not mask.any() else float(duration[mask].mean())
+        rows.append(row)
+    return sorted(rows, key=lambda row: row['worker_seconds'], reverse=True)
+
+
+def analyze_diagnostic(directory,mapping,invocation, selector_policy=None, dense_mode='none'):
     raw=np.load(directory/'measurements.npz')
     counts=raw['worker_counts']
     overflow=bool((counts[:,1]!=0).any())
@@ -135,53 +262,17 @@ def analyze_diagnostic(directory,mapping,invocation, selector_policy=None):
     records=records[np.argsort(records[:,0],kind='stable')]
     checks=dict(no_overflow=not overflow,
         count_matches=len(records)==int(counts[:,0].sum()),
+        worker_counts_match=all(len(worker)==int(counts[index,0]) for index,worker in enumerate(workers)),
         completed=bool((records[:,1]>=records[:,0]).all()),
         enqueue_before_start=bool(((records[:,2]>0)&(records[:,2]<=records[:,0])).all()),
         handler_after_compute=bool((records[:,3]>=records[:,1]).all()),
         retirement_after_handler=bool((records[:,4]>=records[:,3]).all()))
     lifecycle=json.loads((directory/'latency.json').read_text())
-    slot_passes=np.zeros(16,dtype=np.int64)
-    for request in lifecycle['requests']:
-        slot_passes[request['slot']]+=request['graph_passes']
-    # Physical batching changes queue-item counts, but it cannot skip a native
-    # ordinary node or a (layer, token, expert-branch) projection.
-    ordinary=records[records[:,5]==0]
-    observed=np.bincount(ordinary[:,6],minlength=len(mapping))
-    expected=np.zeros(len(mapping),dtype=np.int64)
-    for node in mapping:
-        if node['operator'] not in ('gate_up','down'):
-            expected[node['data']]=slot_passes[node['slot']]
-    checks['ordinary_execution_counts_exact']=np.array_equal(observed,expected)
-    branches_per_family=lifecycle['consumed_rows']*48*8
-    for kind,name in ((0,'W13'),(1,'W2')):
-        selected=records[(records[:,5]==1)&(records[:,6]%4==kind)]
-        checks[name+'_branch_rows_exact']=int(selected[:,8].sum())==branches_per_family
-    names={row['data']:row['operator'] for row in mapping}
-    grouped={}
-    for r in records:
-        operator=('gate_up' if int(r[6])%4==0 else 'down') if r[5] else names[int(r[6])]
-        grouped.setdefault(operator,[]).append(r)
-    rows=[]
-    for name,values in grouped.items():
-        a=np.asarray(values)
-        duration=(a[:,1]-a[:,0]).astype(float)/1e6
-        row=dict(operator=name,tasks=len(a),worker_seconds=float(duration.sum()/1000),
-            mean_ms=float(duration.mean()),p50_ms=float(np.percentile(duration,50)),
-            p95_ms=float(np.percentile(duration,95)),max_ms=float(duration.max()),
-            mean_enqueue_to_start_ms=float(((a[:,0]-a[:,2])/1e6).mean()),
-            mean_done_to_handler_ms=float(((a[:,3]-a[:,1])/1e6).mean()),
-            mean_handler_ms=float(((a[:,4]-a[:,3])/1e6).mean()),
-            mean_useful_output_rows=float((np.ones(len(a)) if name in
-                ('last_hidden','readout_norm','readout_logits','predicted_tokens') else a[:,8]).mean()),
-            mean_slot_active_rows=None if bool(a[0,5]) else float(a[:,8].mean()),
-            prefill_only_tasks=int(((a[:,9]>0)&(a[:,8]==a[:,9])).sum()),
-            decode_only_tasks=int((a[:,9]==0).sum()),
-            mixed_phase_tasks=int(((a[:,9]>0)&(a[:,8]!=a[:,9])).sum()))
-        for phase,mask in [('prefill',(a[:,9]>0)&(a[:,8]==a[:,9])),('decode',a[:,9]==0)]:
-            row[phase+'_worker_seconds']=float(duration[mask].sum()/1000)
-            row[phase+'_mean_ms']=None if not mask.any() else float(duration[mask].mean())
-        rows.append(row)
-    rows.sort(key=lambda x:x['worker_seconds'],reverse=True)
+    work = analyze_work(records, mapping, lifecycle, dense_mode)
+    checks.update(work['checks'])
+    save(directory/'work_counts.json', work)
+    write_csv(directory/'work_counts.csv', work['rows'])
+    rows = operator_timings(records, mapping)
     write_csv(directory/'operator_timings.csv',rows)
     worker_rows=[dict(worker=w,tasks=len(a),compute_s=float((a[:,1]-a[:,0]).sum()/1e9),
         compute_fraction_of_invocation=float((a[:,1]-a[:,0]).sum()/1e9/invocation)) for w,a in enumerate(workers)]
@@ -206,6 +297,7 @@ def analyze_diagnostic(directory,mapping,invocation, selector_policy=None):
     write_csv(directory/'dispatch_timings.csv', split['rows'])
     save(directory/'dispatch.json', split)
     checks['dispatch_accounting'] = split['passed']
+    checks['batch_publications_match_tasks'] = split['successes'] == int((records[:,5] == 1).sum())
     selector = None
     if selector_policy is not None:
         from selector_analysis import analyze_selector
@@ -213,6 +305,7 @@ def analyze_diagnostic(directory,mapping,invocation, selector_policy=None):
         write_csv(directory/'selector_timings.csv', selector['rows'])
         save(directory/'selector.json', selector)
         checks['selector_accounting'] = selector['passed']
+        checks['selected_rows_match_worker_rows'] = int(raw['selector_stats'][1,5]) == int(records[records[:,5] == 1,8].sum())
     membership = None
     if 'membership' in raw:
         from selector_analysis import analyze_membership
@@ -221,7 +314,8 @@ def analyze_diagnostic(directory,mapping,invocation, selector_policy=None):
         write_csv(directory/'membership_timings.csv', membership['rows'])
         save(directory/'membership.json', membership)
         checks['membership_accounting'] = membership['passed']
-    report=dict(dispatch=split,selector=selector,membership=membership,passed=all(checks.values()),checks=checks,physical_tasks=len(records),
+    report=dict(dispatch=split,selector=selector,membership=membership,work=work,
+        dense_mode=dense_mode,passed=all(checks.values()),checks=checks,physical_tasks=len(records),
         summed_worker_seconds=sum(r['worker_seconds'] for r in rows),operators=rows,workers=worker_rows,
         concurrency=concurrency(records,int(header[0]),int(header[1])),scheduler=sched,
         scheduler_span_s=sched_span,scheduler_handling_and_dispatch_s=work_seconds,

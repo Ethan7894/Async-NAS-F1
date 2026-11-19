@@ -102,10 +102,6 @@ static void init_experimental_moe(
   if (dense_mode != "none" && dense_mode != "qkv" &&
       dense_mode != "wo" && dense_mode != "both")
     throw std::runtime_error("MIRAGE_DENSE_BATCHING must be none, qkv, wo, or both");
-  // The real-model dense projections retain their ordinary capacity-P tasks.
-  // Their rectangular dimensions are not the old toy dense-bin dimensions.
-  if (EXPERIMENTAL_MOE_CHUNK_ROWS > 1 && dense_mode != "none")
-    throw std::runtime_error("Chunk capacity greater than one requires dense batching disabled");
   auto moe_rows = experimental_moe_unsigned_env("MIRAGE_MOE_BATCH_ROWS", 4);
   auto moe_us = experimental_moe_unsigned_env("MIRAGE_MOE_TIMEOUT_US", 100);
   auto dense_rows = experimental_moe_unsigned_env("MIRAGE_DENSE_BATCH_ROWS", moe_rows);
@@ -128,9 +124,26 @@ static void init_experimental_moe(
     op.enabled = !dense || dense_mode == "both" ||
         (kind == EXPERIMENTAL_BATCH_QKV && dense_mode == "qkv") ||
         (kind == EXPERIMENTAL_BATCH_WO && dense_mode == "wo");
-    op.input_width = kind == EXPERIMENTAL_BATCH_W2 ? EXPERIMENTAL_MOE_I : EXPERIMENTAL_MOE_H;
-    op.output_width = kind == EXPERIMENTAL_BATCH_W13 ? 2 * EXPERIMENTAL_MOE_I :
-        (kind == EXPERIMENTAL_BATCH_QKV ? 3 * EXPERIMENTAL_MOE_H / 2 : EXPERIMENTAL_MOE_H);
+    // Match the worker's compiled adapter to the native tensor views below.
+    // Dense shapes come from marked linear operators, not a head-ratio guess.
+    switch (kind) {
+      case EXPERIMENTAL_BATCH_W13:
+        op.input_width = EXPERIMENTAL_MOE_H;
+        op.output_width = 2 * EXPERIMENTAL_MOE_I;
+        break;
+      case EXPERIMENTAL_BATCH_W2:
+        op.input_width = EXPERIMENTAL_MOE_I;
+        op.output_width = EXPERIMENTAL_MOE_H;
+        break;
+      case EXPERIMENTAL_BATCH_QKV:
+        op.input_width = EXPERIMENTAL_DENSE_QKV_K;
+        op.output_width = EXPERIMENTAL_DENSE_QKV_N;
+        break;
+      case EXPERIMENTAL_BATCH_WO:
+        op.input_width = EXPERIMENTAL_DENSE_WO_K;
+        op.output_width = EXPERIMENTAL_DENSE_WO_N;
+        break;
+    }
     op.num_experts = dense ? 1 : EXPERIMENTAL_MOE_EXPERTS;
     op.num_branches = dense ? 1 : EXPERIMENTAL_MOE_TOP_K;
     op.threshold = dense ? dense_rows : moe_rows;
@@ -252,7 +265,8 @@ static void init_experimental_moe(
       op.routing = static_cast<int32_t const *>(routing[op_id]);
     }
     // Every token has its own input vector. W13 branches share that vector;
-    // W2 reads P*R branch vectors. Both projections write P*R output vectors.
+    // W2 reads P*R branch vectors. Dense projections have R=1, so their slot
+    // owns P input/output rows even when a decode pass uses only the first.
     // Subtract the whole slot's stride to recover the shared allocation base.
     size_t input_rows = size_t(P) * (kind == EXPERIMENTAL_BATCH_W2 ? R : 1);
     same_pointer(op.input, static_cast<char *>(x.base_ptr) - size_t(slot) * input_rows * K * 2);

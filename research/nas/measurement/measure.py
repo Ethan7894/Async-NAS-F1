@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Compare FIFO winner-loop variants without changing selection policy."""
+"""Compare selectors and dense batching without changing selection policy."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import importlib
 import json
 import os
@@ -22,6 +23,25 @@ import demo
 
 def save(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
+
+
+def run_cases(variants, dense_modes, dense_markers=False):
+    """Keep old output names unless this is an explicit dense comparison."""
+    marked = dense_markers or dense_modes != ['none']
+    return [(variant, mode, f'{variant}_dense_{mode}' if marked else variant)
+            for variant in variants for mode in dense_modes]
+
+
+def graph_geometry(pk, graph, mapping, dense_markers):
+    """Record shapes and native task identities, without device addresses."""
+    structure = dict(mapping=mapping,
+        views=[dict(inputs=node['inputs'], outputs=node['outputs']) for node in graph['all_data']])
+    return dict(dense_markers=dense_markers, chunk_rows=4,
+        dense_projection_shapes=getattr(pk, '_dense_projection_shapes', {}),
+        graph_sha256=hashlib.sha256(json.dumps(structure, sort_keys=True).encode()).hexdigest(),
+        compile_shape_flags=[flag for flag in pk._compile_command if flag.startswith(
+            ('-DNAS_DENSE_', '-DNAS_PREFILL_CHUNK_ROWS=', '-DNAS_MOE_TOP_K=',
+             '-DNAS_MOE_STATE_SLOTS=', '-DNAS_MOE_LAYERS=', '-DNAS_MOE_H=', '-DNAS_MOE_I='))])
 
 
 @contextmanager
@@ -101,6 +121,7 @@ def run(args):
         print(json.dumps(status), flush=True)
     pk = None
     try:
+        dense_markers = args.dense_markers or args.dense_modes != ['none']
         data = validate(json.loads(args.workload.read_text()))
         assert data['chunk_size'] == 4 and len(data['prompts']) == 64
         hf = json.loads(args.hf_reference.read_text())
@@ -110,6 +131,8 @@ def run(args):
         os.environ.update(MIRAGE_HOME=str(ROOT), MIRAGE_ROOT=str(ROOT),
             MIRAGE_TASK_GRAPH_MODE='resident_data', MIRAGE_RESIDENT_EXECUTION_MODE='scheduler_dispatch',
             MIRAGE_DENSE_BATCHING='none', MIRAGE_MOE_BATCH_ROWS='8', MIRAGE_MOE_TIMEOUT_US='100',
+            MIRAGE_DENSE_BATCH_ROWS=str(args.dense_batch_rows),
+            MIRAGE_DENSE_TIMEOUT_US=str(args.dense_timeout_us),
             MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0',
             MIRAGE_COMPARE_SEQUENCE_REPEATS='1', MPK_MAX_TOKENS_PER_REQUEST='64')
         sys.path[:0] = [str(ROOT / 'python'), str(ROOT / 'demo/context_io')]
@@ -130,7 +153,10 @@ def run(args):
             mirage=mi.__file__, extension=mirage.core.__file__, gpu=str(torch.cuda.get_device_properties(0)),
             node=os.uname().nodename, job=os.getenv('SLURM_JOB_ID'), slots=16, workers=16, schedulers=1,
             layers=48, chunk_rows=4, requests=64, threshold=8, timeout_us=100, physical_capacity=16,
-            descriptor_pool=16, dense_batching=False, completion_budget=args.completion_budget, selectors=sorted({v.split("_",1)[1] for v in args.variants}), injected_delay=False,
+            descriptor_pool=16, dense_batching=any(mode != 'none' for mode in args.dense_modes),
+            dense_modes=args.dense_modes, dense_markers=dense_markers,
+            dense_threshold=args.dense_batch_rows, dense_timeout_us=args.dense_timeout_us,
+            completion_budget=args.completion_budget, selectors=sorted({v.split("_",1)[1] for v in args.variants}), injected_delay=False,
             mode='resident_data/scheduler_dispatch', model=manifest['model'], revision=manifest['revision'],
             task_trace=False, optional_activation_capture=False, context_output_copy=True))
         save(out / 'workload.json', data)
@@ -148,8 +174,10 @@ def run(args):
         progress('weights_ready')
         summary = []
         previous = None
+        first_geometry = None
         baseline = torch.load(args.baseline_outputs, map_location='cpu', weights_only=True)
-        for variant in args.variants:
+        for variant, dense_mode, name in run_cases(args.variants, args.dense_modes, args.dense_markers):
+            os.environ['MIRAGE_DENSE_BATCHING'] = dense_mode
             # Preserve completed results if the allocation is too short for a
             # further full invocation. Never truncate a request for a benchmark.
             remaining = args.budget_seconds - (time.monotonic()-started)
@@ -162,11 +190,11 @@ def run(args):
             initial_estimate = 120 if policy.startswith('fifo') else (180 if policy == 'histogram' else 1353)
             estimate = max([x['invocation_seconds'] for x in summary if x['selector']==policy] or [initial_estimate])
             if remaining < estimate * 1.15 + 180:
-                progress('insufficient_time_for_next_variant', skipped=variant, remaining=remaining)
+                progress('insufficient_time_for_next_variant', skipped=name, remaining=remaining)
                 raise RuntimeError('Insufficient allocation time: required comparison is incomplete')
-            directory = out / variant
+            directory = out / name
             directory.mkdir()
-            progress('build_graph', variant=variant)
+            progress('build_graph', variant=name, dense_mode=dense_mode)
             count, slots, p = 64, 16, 4
             contexts = count*64
             inputs = torch.full((contexts, 1), -1, dtype=torch.int64, device='cuda')
@@ -178,7 +206,8 @@ def run(args):
             history = torch.empty((contexts, 1), dtype=torch.int64, device='cuda')
             saved = torch.empty((contexts, demo.H), dtype=torch.bfloat16, device='cuda')
             pk = make_kernel(mi, torch, slots, p, data['eos_token_id'])
-            buffers = demo.build_graph(pk, torch, weights, slots, 48, readout=True, chunk_rows=p)
+            buffers = demo.build_graph(pk, torch, weights, slots, 48, readout=True,
+                                       chunk_rows=p, dense_markers=dense_markers)
             last_hidden = buffers['last_hidden']
             graph = json.loads(pk.generate_task_graph()['json_file'])
             pk.set_request_slots(demo.assign_slots(graph, buffers, slots))
@@ -197,17 +226,25 @@ def run(args):
                 compute_bound=bound, worker=args.work_queue_capacity,
                 completion=args.work_queue_capacity, scheduler=args.control_queue_capacity))
             probes, pointers = allocate_probe(torch, count, len(mapping), args.task_capacity, variant.startswith('diagnostic'))
-            progress('compile', variant=variant)
+            progress('compile', variant=name)
+            # The selector argument stays unchanged; a dense suffix is only an
+            # output label and must never be parsed as part of the policy.
             with compile_options(args, directory, pointers, variant):
                 pk.compile(context_io=(inputs,saved,buffers['slot_ids'],last_hidden),
                     context_chunk_size=p, context_prefill=(prompt_lengths,lengths),
                     context_autoregressive=(buffers['predicted_tokens'],history), output_dir=str(directory))
+            save(directory/'final_compile_command.json', pk._compile_command)
+            geometry = graph_geometry(pk, graph, mapping, dense_markers)
+            save(directory/'comparison_geometry.json', geometry)
+            if first_geometry is None:
+                first_geometry = geometry
+            assert geometry == first_geometry, 'Comparison graph or compile geometry changed'
             reset(torch, buffers, history, lengths, saved, probes)
             # CUDA events bracket the complete invocation. In the instrumented
             # variants the device-global timer separately brackets preparation
             # through scheduler shutdown; host delivery/network is not included.
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            progress('execute', variant=variant)
+            progress('execute', variant=name)
             host_start = time.monotonic()
             start.record()
             pk()
@@ -215,7 +252,7 @@ def run(args):
             torch.cuda.synchronize()
             elapsed = start.elapsed_time(end)/1000
             host_elapsed = time.monotonic()-host_start
-            progress('executed', variant=variant, invocation_seconds=elapsed)
+            progress('executed', variant=name, invocation_seconds=elapsed)
             tokens = history.reshape(count,64).cpu()
             lens = lengths.cpu()
             saved_cpu = saved.reshape(count,64,demo.H).cpu()
@@ -244,7 +281,12 @@ def run(args):
                     bool((tokens[request,length:] == -1).all()) and
                     bool(torch.isfinite(saved_cpu[request,:length]).all()) and
                     bool(torch.isnan(saved_cpu[request,length:]).all()))
-            report = dict(variant=variant, selector=policy, completion_budget=args.completion_budget,
+            report = dict(variant=name, selector_variant=variant, selector=policy,
+                dense_mode=dense_mode, dense_markers=dense_markers,
+                dense_threshold=args.dense_batch_rows, dense_timeout_us=args.dense_timeout_us,
+                moe_threshold=8, moe_timeout_us=100,
+                same_graph_geometry_as_first=geometry == first_geometry,
+                completion_budget=args.completion_budget,
                 fifo_cache_oldest=policy in ('fifo_cached', 'fifo_cached_unchecked', 'fifo_hot'),
                 fifo_hot_records=policy == 'fifo_hot',
                 fifo_skip_static_checks=policy in ('fifo_cached_unchecked', 'fifo_hot'),
@@ -253,8 +295,13 @@ def run(args):
                 same_tokens_as_preserved_control=bool(torch.equal(tokens,baseline["tokens"]) and
                     torch.equal(lens,baseline["lengths"])),
                 generated_tokens=int(lens.sum()), basic_output_checks=all(checks),
+                prefill_rows=sum(prompt['length'] for prompt in data['prompts']),
+                decode_rows=int(lens.sum())-count,
+                consumed_rows=sum(prompt['length'] for prompt in data['prompts'])+int(lens.sum())-count,
+                graph_passes=sum(prompt['length']//p for prompt in data['prompts'])+int(lens.sum())-count,
                 hf_agreement=compare_hf(tokens,lens,hf),
-                same_tokens_as_first=None if previous is None else bool(torch.equal(tokens,previous)),
+                same_tokens_as_first=None if previous is None else bool(torch.equal(tokens,previous[0]) and
+                    torch.equal(lens,previous[1])),
                 texts=[tokenizer.decode(tokens[i,:int(lens[i])].tolist(),skip_special_tokens=True) for i in range(count)])
             report['amortized_seconds_per_token'] = elapsed/report['generated_tokens']
             if variant.startswith('diagnostic'):
@@ -266,9 +313,11 @@ def run(args):
                 report['cache_checks_passed'] = all(r['valid_finite'] and r['all_valid_positions_written'] and
                     r['never_used_suffix_poisoned'] for r in cache)
             if variant.startswith('diagnostic'):
-                report['diagnostic'] = analyze_diagnostic(directory, mapping, elapsed, selector_policy=policy)
+                report['diagnostic'] = analyze_diagnostic(directory, mapping, elapsed,
+                    selector_policy=policy, dense_mode=dense_mode)
             report['passed'] = (report['basic_output_checks'] and
                 report['same_tokens_as_preserved_control'] and report['same_tokens_as_first'] is not False and
+                report['same_graph_geometry_as_first'] and
                 report.get('lifecycle',{}).get('passed',True) and report.get('cache_checks_passed',True) and
                 report.get('diagnostic',{}).get('passed',True) and report.get('clock_agreement_passed',True))
             save(directory/'report.json',report)
@@ -276,9 +325,9 @@ def run(args):
             save(out/'summary.json',summary)
             from report import write_report
             write_report(out)
-            progress('validated',variant=variant,passed=report['passed'])
+            progress('validated',variant=name,passed=report['passed'])
             assert report['passed'], directory/'report.json'
-            previous = tokens.clone()
+            previous = (tokens.clone(), lens.clone())
             pk.finalize()
             pk = None
             del buffers, probes, pointers, inputs, prompt_lengths, history, saved, lengths, last_hidden
@@ -302,6 +351,11 @@ if __name__=='__main__':
                         default=['control_fifo','control_fifo_cached_unchecked',
                                  'diagnostic_fifo','diagnostic_fifo_cached','diagnostic_fifo_cached_unchecked'])
     parser.add_argument('--packed-weights',type=Path)
+    parser.add_argument('--dense-modes',nargs='+',choices=('none','qkv','wo','both'),default=['none'])
+    parser.add_argument('--dense-markers',action='store_true',
+                        help='Mark dense projections, including a none-only control')
+    parser.add_argument('--dense-batch-rows',type=int,default=8)
+    parser.add_argument('--dense-timeout-us',type=int,default=100)
     parser.add_argument('--compare-loader',action='store_true',help='Time and byte-check original loading before packed loading')
     parser.add_argument('--completion-budget',type=int,choices=(1,16),default=1)
     parser.add_argument('--baseline-outputs',type=Path,required=True)
@@ -311,4 +365,8 @@ if __name__=='__main__':
     args = parser.parse_args()
     if args.compare_loader and not args.packed_weights:
         parser.error('--compare-loader requires --packed-weights')
+    if len(set(args.dense_modes)) != len(args.dense_modes):
+        parser.error('--dense-modes must not contain duplicates')
+    if not 1 <= args.dense_batch_rows <= 16 or not 0 <= args.dense_timeout_us <= 1000000:
+        parser.error('Dense batch threshold must be 1..16 and timeout 0..1000000 us')
     run(args)
