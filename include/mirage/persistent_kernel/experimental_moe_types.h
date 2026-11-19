@@ -69,7 +69,14 @@ static_assert(EXPERIMENTAL_MOE_TOP_K >= 1 && EXPERIMENTAL_MOE_TOP_K <= 8,
 #error "Legacy cohort, occupancy, and task-timing modes require one token and one branch per slot"
 #endif
 constexpr uint32_t EXPERIMENTAL_MOE_EXPERTS = 128;
-constexpr uint32_t EXPERIMENTAL_MOE_POOL = 16;
+// Experiment override: pool capacity limits outstanding physical batches,
+// independently of request slots, worker CTAs, and the 16-row GEMM capacity.
+#ifndef NAS_MOE_POOL
+#define NAS_MOE_POOL 16
+#endif
+constexpr uint32_t EXPERIMENTAL_MOE_POOL = NAS_MOE_POOL;
+static_assert(NAS_MOE_POOL > 0 && NAS_MOE_POOL < 0x80000000ULL,
+              "Descriptor indices must fit below the tagged queue-item bit");
 enum ExperimentalBatchKind : uint32_t {
   EXPERIMENTAL_BATCH_W13 = 0,
   EXPERIMENTAL_BATCH_W2 = 1,

@@ -336,6 +336,9 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   auto lookup_end = nas_probe::clock();
 #endif
   if (free_batch < 0) {
+#ifdef NAS_SLOT_POOL_STATS_ADDRESS
+    dense_prompt_probe::attempt(dense_prompt_probe::NO_DESCRIPTOR, state.in_flight);
+#endif
 #ifdef NAS_DISPATCH_BREAKDOWN
     nas_probe::dispatch_stage(nas_probe::NO_DESCRIPTOR, nas_probe::LOOKUP,
                               dispatch_begin, lookup_end);
@@ -377,6 +380,9 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   auto selection_end = nas_probe::clock();
 #endif
   if (selected.op_id < 0) {
+#ifdef NAS_SLOT_POOL_STATS_ADDRESS
+    dense_prompt_probe::attempt(dense_prompt_probe::NO_ELIGIBLE, state.in_flight);
+#endif
 #ifdef NAS_SELECTOR_BREAKDOWN
     nas_probe::selector(selection_timing.boundary, selection_timing.groups,
                         selected.group_count, selected.count, selected.reason, false);
@@ -508,6 +514,10 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
 #endif
   atom_add_release_gpu_u64(&config.worker_queue_last_ready_task_id[worker], 1);
   next_worker = (next_worker + 1) % config.num_workers;
+#ifdef NAS_DENSE_PROMPT_STATS_ADDRESS
+  // Measurement stores follow normal worker-queue publication.
+  dense_prompt_probe::published(config, batch, selected.reason);
+#endif
 #ifdef NAS_DISPATCH_BREAKDOWN
   auto publication_end = nas_probe::clock();
 #ifdef NAS_SELECTOR_BREAKDOWN
@@ -696,6 +706,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
   size_t worker_positions[MAX_WORKER_PER_SCHEDULER] = {};
   unsigned long long completion_cursor = 0u, event_cursor = 0u;
   int next_worker = 0;
+#if defined(MODE_ONLINE_PINNED)
+  bool online_stopping = false; // Publish shutdown once, then consume it normally.
+#endif
 #ifdef NAS_INVESTIGATE_LOCKSTEP_RESTART
   // A local held[] array raises the scheduler launch's local-memory demand.
   // Persistent workers are already running when that launch is submitted.
@@ -788,6 +801,10 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
         // Retire this physically finished descriptor even when some members'
         // logical joins still await branches in other descriptors. Keeping it
         // live until those joins finish could exhaust the pool and deadlock.
+#ifdef NAS_DENSE_PROMPT_STATS_ADDRESS
+        dense_prompt_probe::retired(batch.op_id,
+            static_cast<uint32_t>(&batch - config.experimental_moe->batches));
+#endif
         batch.live = 0u;
         require_request_slot_invariant(config.experimental_moe->in_flight > 0u);
         config.experimental_moe->in_flight--;
@@ -869,6 +886,11 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
                          event, event >> 32, 0);
       progress = true;
     }
+#if defined(MODE_ONLINE_PINNED)
+    // Poll even when all slots are idle. A late host arrival must wake this
+    // same invocation without a global END/reset or a second kernel launch.
+    progress = poll_online_requests(config, online_stopping) || progress;
+#endif
     // Include unsuccessful scans: they consume scheduler time too.
     NAS_SCHED_TRACE_BEGIN(dispatch);
     bool dispatched = experimental_moe_dispatch(config, next_worker,

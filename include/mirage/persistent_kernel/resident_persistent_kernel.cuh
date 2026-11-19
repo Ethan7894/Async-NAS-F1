@@ -366,7 +366,7 @@ __global__ void init_kernel(ResidentRuntimeConfig config) {
   // Only a single thread that initializes everything
   if (threadIdx.x == 0) {
     // initialize metadata
-#if defined(MODE_OFFLINE) || defined(MODE_ONLINE)
+#if defined(MODE_OFFLINE) || defined(MODE_ONLINE) || defined(MODE_ONLINE_PINNED)
     for (int i = 0; i < config.total_num_requests; i++) {
       config.step[i] = 0;
     }
@@ -432,6 +432,12 @@ __global__ void prepare_kernel(ResidentRuntimeConfig config,
     config.slot_state[slot] = REQUEST_SLOT_INACTIVE;
     if (config.num_contexts >= 0) config.request_ids[slot] = -1;
     if (config.num_decode_requests >= 0) config.decode_slot_request_ids[slot] = -1;
+#if defined(MODE_ONLINE_PINNED)
+    config.request_rids[slot] = -1;
+    config.online_output_state[slot] = 0;
+    st_release_sys_i32(&config.pinned_step[slot], -1);
+    st_release_sys_i32(&config.pinned_rid_at_row[slot], -1);
+#endif
     if (config.prefill_chunk_capacity > 0) {
       config.slot_token_position[slot] = 0;
       config.slot_chunk_rows[slot] = 0; // Admission publishes a valid count.
@@ -506,6 +512,12 @@ __global__ void prepare_kernel(ResidentRuntimeConfig config,
     // This preparation kernel completes before any persistent worker starts.
     if (config.num_contexts >= 0) *config.next_request_id = 0;
     if (config.num_decode_requests >= 0) *config.decode_next_request = 0;
+#if defined(MODE_ONLINE_PINNED)
+    // One invocation is one bounded session. Do not reset host request-ready
+    // flags: requests may have arrived before this launch.
+    *config.gpu_req_head = 0;
+    *config.gpu_comp_tail = 0;
+#endif
     if (config.num_request_slots > 0) {
       *config.completed_request_slot_count = 0u;
     }
@@ -713,6 +725,16 @@ __device__ __forceinline__ bool
     return true;
   }
 #endif
+}
+#endif
+
+#ifdef MODE_ONLINE_PINNED
+// Online resident graphs advance individual slots in the binned controller.
+// Global batch preparation would compact metadata still read by other slots.
+__device__ __forceinline__ bool
+prepare_next_batch(ResidentRuntimeConfig const &config) {
+  require_request_slot_invariant(false);
+  return false;
 }
 #endif
 
@@ -2959,11 +2981,15 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       num_workers > MAX_NUM_WORKERS || num_remote_schedulers < 0) {
     throw std::invalid_argument("Invalid resident worker/scheduler counts");
   }
-  if (meta_tensors.size() != 11 || kv_group_block_sizes.size() != 1 ||
+  size_t expected_metadata = 11;
+#if defined(MODE_ONLINE_PINNED)
+  expected_metadata += 12; // The unchanged native pinned-ring ABI.
+#endif
+  if (meta_tensors.size() != expected_metadata || kv_group_block_sizes.size() != 1 ||
       kv_group_window_sizes.size() != 1 ||
       kv_group_block_sizes[0] != MPK_PAGE_SIZE || kv_group_window_sizes[0] != 0) {
     throw std::invalid_argument(
-        "Resident initialization requires 11 metadata tensors and one "
+        "Resident initialization requires its mode-specific metadata and one "
         "full-attention KV group with block size MPK_PAGE_SIZE");
   }
   if (model_tensor_names.size() != model_tensor_ptrs.size()) {
@@ -2990,6 +3016,40 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       static_cast<int *>(meta_tensors[9]);
   global_runtime_config.paged_kv_indices_snapshot[0] =
       static_cast<int *>(meta_tensors[10]);
+#if defined(MODE_ONLINE_PINNED)
+  // Match native MPK's order exactly so its OnlinePinnedRuntime owns the host
+  // rings. Resident serving changes slot preparation, not this protocol.
+  // These assignments bind existing pinned allocations; no buffers are copied.
+  // C = ring capacity; S = NAS slots. Publication uses system-scope
+  // acquire/release operations, not volatile alone.
+  // [C] CPU publishes ready=1 after writing an entry; GPU clears it on admission.
+  global_runtime_config.pinned_req_ready = static_cast<int32_t volatile *>(meta_tensors[11]);
+  // [C] Host-visible request ID, preserved in the eventual completion.
+  global_runtime_config.pinned_req_request_id = static_cast<int32_t *>(meta_tensors[12]);
+  // [C] Number of prompt tokens in the corresponding incoming inbox row.
+  global_runtime_config.pinned_req_prompt_len = static_cast<int32_t *>(meta_tensors[13]);
+  // [C] Requested starting progress; this NAS adapter currently requires zero.
+  global_runtime_config.pinned_req_initial_step = static_cast<int32_t *>(meta_tensors[14]);
+  // [C] GPU publishes ready=1 after writing completion metadata; CPU clears it
+  // after consuming the notification. Output-row release is a separate ACK.
+  global_runtime_config.pinned_comp_ready = static_cast<int32_t volatile *>(meta_tensors[15]);
+  // [C] Host-visible ID of the request that finished.
+  global_runtime_config.pinned_comp_request_id = static_cast<int32_t *>(meta_tensors[16]);
+  // [C] Row in config.tokens holding the result; equals the NAS slot ID.
+  global_runtime_config.pinned_comp_buffer_row = static_cast<int32_t *>(meta_tensors[17]);
+  // [C] Last valid token index including the prompt, not generated-token count.
+  global_runtime_config.pinned_comp_final_step = static_cast<int32_t *>(meta_tensors[18]);
+  // Scalar: CPU sets 1 to request that GPU shut down once remaining work drains.
+  global_runtime_config.pinned_shutdown = static_cast<int32_t volatile *>(meta_tensors[19]);
+  // [S] GPU publishes the latest valid token index. CPU writes -1 after
+  // reading completed output to acknowledge that this row can be reused.
+  global_runtime_config.pinned_step = static_cast<int32_t volatile *>(meta_tensors[20]);
+  // [C, 64] int64 prompt IDs, written by CPU and copied by GPU on admission.
+  global_runtime_config.pinned_inbox_tokens = static_cast<int64_t *>(meta_tensors[21]);
+  // [S] GPU publishes the host-visible owner ID for each output row, or -1
+  // when unowned. Ownership stays stable until the CPU releases the output.
+  global_runtime_config.pinned_rid_at_row = static_cast<int32_t volatile *>(meta_tensors[22]);
+#endif
   global_runtime_config.kv_group_block_sizes[0] = kv_group_block_sizes[0];
   global_runtime_config.kv_group_window_sizes[0] = kv_group_window_sizes[0];
   global_runtime_config.num_workers = num_workers;
@@ -3046,7 +3106,7 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
   int npes = 1;
 #endif
 
-#if defined(MODE_OFFLINE) || defined(MODE_ONLINE)
+#if defined(MODE_OFFLINE) || defined(MODE_ONLINE) || defined(MODE_ONLINE_PINNED)
   global_runtime_config.request_ids =
       gpu_malloc<int>(sizeof(int) * (MPK_MAX_NUM_BATCHED_REQUESTS + 1));
   global_runtime_config.next_request_id = gpu_malloc<int>(sizeof(int));
@@ -3055,6 +3115,13 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
   global_runtime_config.page_queue_head = gpu_malloc<int>(sizeof(int));
   global_runtime_config.page_queue_tail = gpu_malloc<int>(sizeof(int));
   global_runtime_config.total_num_requests = total_num_requests;
+#endif
+#if defined(MODE_ONLINE_PINNED)
+  global_runtime_config.gpu_req_head = gpu_malloc<int32_t>(sizeof(int32_t));
+  global_runtime_config.gpu_comp_tail = gpu_malloc<int32_t>(sizeof(int32_t));
+  global_runtime_config.request_rids =
+      gpu_malloc<int>(sizeof(int) * MPK_MAX_NUM_BATCHED_REQUESTS);
+  global_runtime_config.online_output_state = nullptr;
 #endif
   global_runtime_config.per_worker_queue_len = 1024;
   global_runtime_config.per_sched_queue_len = 1024;
@@ -3456,6 +3523,9 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       size_t bytes = size_t(global_runtime_config.num_request_slots) * sizeof(int32_t);
       global_runtime_config.slot_token_position = gpu_malloc<int32_t>(bytes);
       global_runtime_config.slot_chunk_rows = gpu_malloc<int32_t>(bytes);
+#if defined(MODE_ONLINE_PINNED)
+      global_runtime_config.online_output_state = gpu_malloc<int32_t>(bytes);
+#endif
     }
     global_runtime_config.num_request_kv_bindings = g_request_kv_bindings.size();
     if (!g_request_kv_bindings.empty()) {
@@ -3982,6 +4052,12 @@ extern "C" void finalize_persistent_kernel() {
   gpu_free(global_runtime_config.decode_next_request);
   gpu_free(global_runtime_config.slot_token_position);
   gpu_free(global_runtime_config.slot_chunk_rows);
+#if defined(MODE_ONLINE_PINNED)
+  gpu_free(global_runtime_config.online_output_state);
+  gpu_free(global_runtime_config.gpu_req_head);
+  gpu_free(global_runtime_config.gpu_comp_tail);
+  gpu_free(global_runtime_config.request_rids);
+#endif
   gpu_free(global_runtime_config.request_kv_bindings);
   gpu_free(global_runtime_config.completed_terminal_data_count);
   gpu_free(global_runtime_config.completed_streaming_data_count);
@@ -3993,7 +4069,7 @@ extern "C" void finalize_persistent_kernel() {
   gpu_free(global_runtime_config.resident_completed_data);
   gpu_free(global_runtime_config.all_tasks);
   gpu_free(global_runtime_config.all_events);
-#if defined(MODE_OFFLINE) || defined(MODE_ONLINE)
+#if defined(MODE_OFFLINE) || defined(MODE_ONLINE) || defined(MODE_ONLINE_PINNED)
   gpu_free(global_runtime_config.next_request_id);
   gpu_free(global_runtime_config.request_ids);
   gpu_free(global_runtime_config.page_queue);

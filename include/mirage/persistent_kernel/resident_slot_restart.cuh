@@ -94,11 +94,16 @@ request_slot_active_rows(ResidentRuntimeConfig const &config,
   return request_slot_active_rows(config, static_cast<uint32_t>(slot));
 }
 
+#include "resident_online.cuh"
+
 // Scheduler 0 calls this only for a free/completed slot. Admission changes
 // request metadata and a scalar seed; the attention workers install the prefix
 // lazily, before their first attention call. Nothing here resets slot epochs.
 __device__ __forceinline__ bool
 try_admit_next_request(ResidentRuntimeConfig const &config, uint32_t slot) {
+#if defined(MODE_ONLINE_PINNED)
+  return try_admit_online_request(config, slot);
+#else
   int request = *config.decode_next_request;
   if (request == config.num_decode_requests) {
     config.decode_slot_request_ids[slot] = -1;
@@ -121,12 +126,16 @@ try_admit_next_request(ResidentRuntimeConfig const &config, uint32_t slot) {
         static_cast<int64_t const *>(config.context_inputs)[request * 64];
   }
   return true;
+#endif
 }
 
 __device__ __forceinline__ bool
 prepare_prefill_request(ResidentRuntimeConfig const &config,
-                        uint32_t slot, uint32_t completed_epoch) {
-  bool needs_request = completed_epoch == 0u;
+                        uint32_t slot, uint32_t completed_epoch,
+                        bool fresh_request = false) {
+  // An online slot can wake after an idle gap with a nonzero epoch. It has no
+  // old pass to consume in that case; epochs remain monotonic across requests.
+  bool needs_request = completed_epoch == 0u || fresh_request;
   if (!needs_request) {
     int request = config.decode_slot_request_ids[slot];
     require_request_slot_invariant(request >= 0 && request < config.num_decode_requests);
@@ -157,12 +166,21 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
 #ifdef NAS_LATENCY_PROBE
       nas_probe::token(output_row, slot, completed_epoch, predicted);
 #endif
+#if defined(MODE_ONLINE_PINNED)
+      needs_request = save_online_prediction(config, slot, position, predicted);
+#else
       needs_request = predicted == config.eos_token_id || position == 64;
+#endif
     }
 #ifdef NAS_COMPARE_IO_ADDRESS
     // Every pass has a distinct capture key, including ignored prompt chunks.
     // Generated-token output rows use a different index after prefill.
     compare_complete(slot, pass);
+#endif
+#if defined(MODE_ONLINE_PINNED)
+    // Do not overwrite this slot's output when the request finishes. The
+    // nonblocking online poll publishes completion and waits for host release.
+    if (needs_request) return false;
 #endif
   }
   if (needs_request && !try_admit_next_request(config, slot)) return false;
@@ -172,6 +190,11 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
   int prompt_length = config.decode_prompt_lengths[request];
   bool prefill = position < prompt_length;
   int rows = prefill ? config.prefill_chunk_capacity : 1;
+#if defined(MODE_ONLINE_PINNED)
+  // Existing kernels already support P or one active row. A short prompt tail
+  // therefore uses scalar passes; no partial-chunk kernel is introduced.
+  if (prefill && prompt_length - position < rows) rows = 1;
+#endif
   require_request_slot_invariant(position >= 0 && position + rows <= 64 &&
       (!prefill || position + rows <= prompt_length));
   auto *input = static_cast<int64_t *>(config.context_slot_inputs) +
@@ -297,9 +320,10 @@ prepare_request_attention(ResidentRuntimeConfig const &config,
 
 __device__ __forceinline__ bool
 prepare_slot(ResidentRuntimeConfig const &config,
-             uint32_t slot, uint32_t completed_epoch) {
+             uint32_t slot, uint32_t completed_epoch,
+             bool fresh_request = false) {
   if (config.prefill_chunk_capacity > 0)
-    return prepare_prefill_request(config, slot, completed_epoch);
+    return prepare_prefill_request(config, slot, completed_epoch, fresh_request);
   if (config.num_decode_requests >= 0)
     return prepare_decode_request(config, slot, completed_epoch);
   if (config.num_contexts >= 0) {
@@ -408,19 +432,20 @@ prepare_slot(ResidentRuntimeConfig const &config,
 
 __device__ __forceinline__ bool
 advance_slot(ResidentRuntimeConfig const &config,
-             uint32_t slot, uint32_t completed_epoch) {
+             uint32_t slot, uint32_t completed_epoch,
+             bool fresh_request = false) {
   // Only scheduler 0 calls this. The completion payload is authoritative;
   // accepting a stale notification could reset a newer pass's counters.
   require_request_slot_invariant(
       slot < static_cast<uint32_t>(config.num_request_slots));
   require_request_slot_invariant(config.slot_iteration[slot] == completed_epoch);
-  uint32_t expected = completed_epoch == 0u ? REQUEST_SLOT_INACTIVE
-                                           : REQUEST_SLOT_COMPLETE;
+  uint32_t expected = (completed_epoch == 0u || fresh_request)
+                          ? REQUEST_SLOT_INACTIVE : REQUEST_SLOT_COMPLETE;
   require_request_slot_invariant(
       atomicAdd(&config.slot_state[slot], 0u) == expected);
   prepare_request_slot_iteration(config, slot);
   ETRACE(31, completed_epoch, slot, DATA_INVALID_ID, -1, 0);
-  if (!prepare_slot(config, slot, completed_epoch)) {
+  if (!prepare_slot(config, slot, completed_epoch, fresh_request)) {
     transition_request_slot_state(config, slot, REQUEST_SLOT_PREPARING,
                                    REQUEST_SLOT_INACTIVE);
     ETRACE(33, completed_epoch, slot, DATA_INVALID_ID, -1, 0);
@@ -442,6 +467,57 @@ advance_slot(ResidentRuntimeConfig const &config,
   }
   return true;
 }
+
+#if defined(MODE_ONLINE_PINNED)
+// Called once per controller loop. One scheduler owns admission, completion
+// publication and slot activation, so no additional GPU atomics are needed.
+__device__ __forceinline__ bool
+poll_online_requests(ResidentRuntimeConfig const &config, bool &stopping) {
+  if (*config.current_iteration == 0u || stopping) return false;
+  bool progress = false;
+  bool unpublished = false;
+  int request_index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
+  bool request_ready = ld_acquire_sys_i32(&config.pinned_req_ready[request_index]) != 0;
+  for (uint32_t slot = 0; slot < static_cast<uint32_t>(config.num_request_slots); ++slot) {
+    if (atomicAdd(&config.slot_state[slot], 0u) != REQUEST_SLOT_INACTIVE) continue;
+    if (config.online_output_state[slot] == 1) {
+      progress = publish_online_completion(config, slot) || progress;
+      unpublished |= config.online_output_state[slot] == 1;
+    }
+    if (config.request_rids[slot] >= 0) {
+      if (config.online_output_state[slot] != 2 ||
+          ld_acquire_sys_i32(&config.pinned_step[slot]) != -1) continue;
+      // The host has copied this row. Reuse is safe without clearing the KV
+      // page: the next request starts at position zero and masks later tokens.
+      st_release_sys_i32(&config.pinned_rid_at_row[slot], -1);
+      config.request_rids[slot] = -1;
+      config.decode_slot_request_ids[slot] = -1;
+      config.request_ids[slot] = -1;
+      config.online_output_state[slot] = 0;
+      progress = true;
+    }
+    if (!request_ready) continue;
+    if (advance_slot(config, slot, config.slot_iteration[slot], true)) {
+      ++*config.active_request_slot_count;
+      progress = true;
+      request_index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
+      request_ready = ld_acquire_sys_i32(&config.pinned_req_ready[request_index]) != 0;
+    }
+  }
+  // Host close first flushes its pending submissions, then sets shutdown.
+  // Final rows need not be acknowledged to exit: they remain allocated and
+  // readable until the host closes the runtime. Queued requests still drain.
+  int index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
+  if (ld_acquire_sys_i32(config.pinned_shutdown) != 0 &&
+      *config.active_request_slot_count == 0u && !unpublished &&
+      ld_acquire_sys_i32(&config.pinned_req_ready[index]) == 0) {
+    terminate_schedulers(config);
+    stopping = true;
+    progress = true;
+  }
+  return progress;
+}
+#endif
 
 __device__ __forceinline__ void
 dispatch_slot(ResidentRuntimeConfig const &config,
@@ -507,9 +583,9 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
     // Only scheduler 0 reads/writes this count; it cannot handle completion
     // notifications until this bootstrap loop has finished.
     *config.active_request_slot_count = active;
-    if (active == 0u) {
-      terminate_schedulers(config);
-    }
+#if !defined(MODE_ONLINE_PINNED)
+    if (active == 0u) terminate_schedulers(config);
+#endif
     return true;
   }
 
@@ -530,9 +606,9 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
       *config.active_request_slot_count = active - 1u;
       // This policy has a closed, finite workload. A serving policy with open
       // admission must also account for incoming requests before shutting down.
-      if (active == 1u) {
-        terminate_schedulers(config);
-      }
+#if !defined(MODE_ONLINE_PINNED)
+      if (active == 1u) terminate_schedulers(config);
+#endif
     }
   }
   return true;
@@ -937,7 +1013,7 @@ static void validate_context_io_bindings(
 // host, before any request can run. Call after the existing graph/ContextIO
 // validators; they establish valid tensor shapes and fixed slot ownership.
 static void validate_decode_request_bindings(
-    ResidentRuntimeConfig const &c, std::vector<FullDataDesc> const &data,
+    ResidentRuntimeConfig &c, std::vector<FullDataDesc> const &data,
     std::vector<ResidentTaskDesc> const &tasks, std::vector<uint32_t> const &slots) {
   if (c.num_decode_requests < 0) return;
   bool const native_prefill = c.prefill_chunk_capacity > 0;
@@ -959,6 +1035,7 @@ static void validate_decode_request_bindings(
   if (c.eos_token_id < -1)
     throw std::runtime_error("Request queue EOS must be -1 (disabled) or a vocabulary token");
 
+#if !defined(MODE_ONLINE_PINNED)
   std::vector<int32_t> prefix(c.num_decode_requests);
   std::vector<int64_t> inputs(c.num_contexts);
   if (c.num_decode_requests > 0) {
@@ -967,6 +1044,7 @@ static void validate_decode_request_bindings(
     CUDA_CHECK(cudaMemcpy(inputs.data(), c.context_inputs,
                           inputs.size() * sizeof(int64_t), cudaMemcpyDeviceToHost));
   }
+#endif
   int vocab = INT32_MAX;
   for (auto const &d : data) {
     if (tasks[d.resident_task_id].task_type == TASK_EMBEDDING_INPUT)
@@ -974,6 +1052,9 @@ static void validate_decode_request_bindings(
   }
   if (vocab == INT32_MAX || c.eos_token_id >= vocab)
     throw std::runtime_error("Request queue needs an embedding vocabulary containing EOS");
+#if defined(MODE_ONLINE_PINNED)
+  c.online_vocab_size = vocab;
+#else
   for (int request = 0; request < c.num_decode_requests; request++) {
     int length = prefix[request];
     if (native_prefill) {
@@ -988,6 +1069,7 @@ static void validate_decode_request_bindings(
       if (inputs[request * 64 + token] < 0 || inputs[request * 64 + token] >= vocab)
         throw std::runtime_error("Every consumed prompt/seed ID must be inside the embedding vocabulary");
   }
+#endif
 
   struct Range { uintptr_t begin, end; };
   auto range = [](void const *ptr, size_t bytes) {
@@ -1153,8 +1235,19 @@ static SlotRestartPlan make_slot_restart_plan(
   // Fixed sequences have T passes per slot; ordinary queue admission uses N
   // as an upper bound. Both retain the conservative whole-invocation bounds.
   if (context_io) {
-#ifndef MODE_OFFLINE
-    throw std::runtime_error("Context IO currently requires offline mode");
+#if !defined(MODE_OFFLINE) && !defined(MODE_ONLINE_PINNED)
+    throw std::runtime_error("Context IO requires offline or resident online-pinned mode");
+#endif
+#if defined(MODE_ONLINE_PINNED)
+#ifndef MIRAGE_EXPERIMENTAL_MOE_BATCHING
+    throw std::runtime_error("Resident online serving requires the binned controller");
+#endif
+    if (!native_prefill || config.num_local_schedulers != 1 ||
+        config.num_remote_schedulers != 0 || config.max_seq_length != 64 ||
+        config.total_num_requests != config.num_request_slots ||
+        config.num_decode_requests != NAS_RESIDENT_ONLINE_MAX_REQUESTS ||
+        NAS_RESIDENT_ONLINE_MAX_REQUESTS <= 0)
+      throw std::runtime_error("Resident online serving requires one controller, native prefill, S output rows, and a finite request budget");
 #endif
     if (config.num_request_slots > MPK_MAX_NUM_BATCHED_REQUESTS) {
       throw std::runtime_error("Context slots exceed request_ids allocation");

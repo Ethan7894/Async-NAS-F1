@@ -565,9 +565,10 @@ class PersistentKernel:
         self._context_autoregressive = None
         self._context_requests = None
         self._context_prefill = None
+        self._resident_online_max_requests = 0
         if task_graph_mode == "resident_data":
-            if mode != "offline" or world_size != 1 or num_remote_schedulers != 0:
-                raise ValueError("The resident port supports single-GPU offline execution")
+            if mode not in {"offline", "online_pinned"} or world_size != 1 or num_remote_schedulers != 0:
+                raise ValueError("Resident execution supports single-GPU offline or online_pinned mode")
             if not (1 <= num_local_schedulers <= num_workers <= 160):
                 raise ValueError("Invalid resident worker/scheduler counts")
             if do_sample or (spec_decode_config is not None and
@@ -810,6 +811,8 @@ class PersistentKernel:
             "task_graph_mode": self.task_graph_mode,
             "context_chunk_size": getattr(self, "_context_chunk_size", 1),
             "context_prefill": getattr(self, "_context_prefill_enabled", False),
+            "resident_online_max_requests": self._resident_online_max_requests,
+            "pinned_ring_capacity": self.pinned_ring_capacity,
             "max_seq_length": self.max_seq_length,
             "max_num_batched_requests": self.max_num_batched_requests,
             "max_num_batched_tokens": self.max_num_batched_tokens,
@@ -842,6 +845,11 @@ class PersistentKernel:
         current_prefill = getattr(self, "_context_prefill_enabled", False)
         if saved_prefill != current_prefill:
             errors.append(f"context_prefill: saved={saved_prefill}, current={current_prefill}")
+        for key, current in (
+                ("resident_online_max_requests", self._resident_online_max_requests),
+                ("pinned_ring_capacity", self.pinned_ring_capacity)):
+            if saved.get(key, 0) != current:
+                errors.append(f"{key}: saved={saved.get(key, 0)}, current={current}")
         checks = [
             ("mode", self.mode),
             ("max_seq_length", self.max_seq_length),
@@ -3807,20 +3815,73 @@ class PersistentKernel:
         self.kn_graph.customized([hot_token, d2t_table, target_token], tb_graph)
         self.kn_graph.register_task(tb_graph, "eagle3_d2t_remap", params)
 
+    def _bind_resident_online(self, kwargs):
+        """Bound one live session while retaining the existing finite queue proof.
+
+        Requests arrive after launch, but at most N are accepted in one session.
+        The ordinary ContextIO allocation reserves N * 64 rows; native pinned
+        rings transport prompts/results without changing the slot-private KV.
+        """
+        limit = kwargs.get("resident_online_max_requests")
+        online = self.task_graph_mode == "resident_data" and self.mode == "online_pinned"
+        if not online:
+            if limit is not None:
+                raise ValueError("resident_online_max_requests requires resident_data online_pinned")
+            self._resident_online_max_requests = 0
+            return
+        if type(limit) is not int or not 1 <= limit <= 0x7fffffff // 64:
+            raise ValueError("Resident online serving requires a positive bounded max_requests")
+        if (self.num_local_schedulers != 1 or self.max_seq_length != 64
+                or self._data_slot_ids is None or kwargs.get("context_prefill") is None):
+            raise ValueError("Resident online serving requires one scheduler, annotated slots, "
+                             "64-token capacity, and context_prefill")
+        slots = max(self._data_slot_ids) + 1
+        cap = self.pinned_ring_capacity
+        if type(cap) is not int or cap < 1 or cap & (cap - 1):
+            raise ValueError("pinned_ring_capacity must be a positive power of two")
+        tokens = self.meta_tensors["tokens"]
+        if (tokens.dtype != torch.int64 or not tokens.is_cuda or not tokens.is_contiguous()
+                or tokens.device.index != self.mpi_rank or tuple(tokens.shape) != (slots, 64)):
+            raise ValueError("Online tokens must be contiguous CUDA int64 [num_slots,64]")
+        step = self.meta_tensors.get("step")
+        if (not isinstance(step, torch.Tensor) or step.dtype != torch.int32
+                or not step.is_cuda or step.device.index != self.mpi_rank
+                or not step.is_contiguous() or step.ndim != 1 or step.numel() < slots):
+            raise ValueError("Online step must be a CUDA int32 vector with one entry per slot")
+        # The native helper accesses these pointers directly from CPU and GPU.
+        # A pageable tensor would look valid to Python but violate that protocol.
+        shapes = {
+            **{name: (cap,) for name in (
+                "pinned_req_ready", "pinned_req_request_id", "pinned_req_prompt_len",
+                "pinned_req_initial_step", "pinned_comp_ready", "pinned_comp_request_id",
+                "pinned_comp_buffer_row", "pinned_comp_final_step")},
+            "pinned_shutdown": (1,), "pinned_step": (slots,),
+            "pinned_rid_at_row": (slots,), "pinned_inbox_tokens": (cap, 64),
+        }
+        for name, shape in shapes.items():
+            tensor = self.meta_tensors.get(name)
+            dtype = torch.int64 if name == "pinned_inbox_tokens" else torch.int32
+            if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                    or not tensor.is_pinned() or tensor.dtype != dtype
+                    or not tensor.is_contiguous() or tuple(tensor.shape) != shape):
+                raise ValueError(f"{name} must be pinned contiguous CPU {dtype} {shape}")
+        self._resident_online_max_requests = limit
+
     def _bind_context_chunk(self, kwargs):
-        """Select the slot capacity and optional full-chunk prefill policy."""
+        """Select the slot capacity and optional prefill policy."""
+        self._bind_resident_online(kwargs)
         rows = kwargs.get("context_chunk_size", 1)
         if type(rows) is not int or not 1 <= rows <= 4:
             raise ValueError("context_chunk_size must be an integer in 1..4")
         prefill = kwargs.get("context_prefill") is not None
         if prefill:
             if (self.target_cc != 90 or self.task_graph_mode != "resident_data"
-                    or self.mode != "offline" or kwargs.get("context_io") is None
+                    or self.mode not in {"offline", "online_pinned"} or kwargs.get("context_io") is None
                     or kwargs.get("context_sequence") is not None
                     or kwargs.get("context_requests") is not None
                     or kwargs.get("context_autoregressive") is None
                     or int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1")) != 1):
-                raise ValueError("context_prefill requires Hopper offline resident_data, ContextIO "
+                raise ValueError("context_prefill requires Hopper offline/online_pinned resident_data, ContextIO "
                                  "and autoregressive feedback, without context_sequence or context_requests")
         elif rows > 1:
             if (self.target_cc != 90 or self.task_graph_mode != "resident_data"
@@ -3845,10 +3906,10 @@ class PersistentKernel:
         """
         if buffers is None:
             return None
-        if (self.task_graph_mode != "resident_data" or self.mode != "offline"
+        if (self.task_graph_mode != "resident_data" or self.mode not in {"offline", "online_pinned"}
                 or self.world_size != 1 or self.num_remote_schedulers != 0
                 or self.spec_decode_config is not None or self._data_slot_ids is None):
-            raise ValueError("Context IO requires annotated, single-GPU offline resident_data")
+            raise ValueError("Context IO requires annotated, single-GPU offline/online_pinned resident_data")
         if "MIRAGE_RESIDENT_SLOT_ITERATIONS" in os.environ:
             raise ValueError("Choose context_io or MIRAGE_RESIDENT_SLOT_ITERATIONS, not both")
         if not isinstance(buffers, (tuple, list)) or len(buffers) != 4:
@@ -4006,7 +4067,12 @@ class PersistentKernel:
         if lengths.shape != prompts.shape or context_io[4] != count * 64:
             raise ValueError("Prefill IO needs N prompt/length entries and N*64 input/output rows")
         capacity = self._context_chunk_size
-        if bool(((prompts <= 0) | (prompts > 64) | (prompts % capacity != 0)).any().item()):
+        if self._resident_online_max_requests:
+            if count != self._resident_online_max_requests:
+                raise ValueError("Online prefill metadata must reserve max_requests entries")
+            # Prompt values arrive through the pinned ring after launch. Their
+            # lengths/tokens are checked by ResidentOnlineRuntime.submit().
+        elif bool(((prompts <= 0) | (prompts > 64) | (prompts % capacity != 0)).any().item()):
             raise ValueError("Every prompt length must be in 1..64 and divisible by context_chunk_size")
         tensors = (*self._context_io, prompts, lengths)
         ranges = [(t.data_ptr(), t.data_ptr() + t.numel() * t.element_size()) for t in tensors]
@@ -4217,6 +4283,8 @@ class PersistentKernel:
             test_mode=self.test_mode,
         )
         cc_cmd.append(f"-DNAS_PREFILL_CHUNK_ROWS={self._context_chunk_size}")
+        if self._resident_online_max_requests:
+            cc_cmd.append(f"-DNAS_RESIDENT_ONLINE_MAX_REQUESTS={self._resident_online_max_requests}")
         # Derive dense geometry from the graph; model builders only mark kinds.
         for kind, prefix in (("qkv", "NAS_DENSE_QKV"),
                              ("attention_projection", "NAS_DENSE_WO")):

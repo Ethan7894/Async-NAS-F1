@@ -395,6 +395,15 @@ struct ResidentRuntimeConfig : public RuntimeConfig {
   // and of the number of accepted output predictions.
   int32_t *slot_token_position = nullptr;         // [slots], next input position
   int32_t *slot_chunk_rows = nullptr;             // [slots], P during prefill, 1 during decode
+#if defined(MODE_ONLINE_PINNED)
+  // Native's pinned mode has no global pass cursor. Resident queue bounds and
+  // diagnostics still use one, so keep this counter in the resident config.
+  int *next_request_id = nullptr;
+  int online_vocab_size = 0;
+  // 0: running/free, 1: finished and waiting to publish, 2: published. A
+  // published slot stays reserved until the host acknowledges its output.
+  int32_t *online_output_state = nullptr; // [slots], controller-owned
+#endif
   int num_request_kv_bindings = 0;
   RequestKVBinding *request_kv_bindings = nullptr; // Runtime-owned GPU copy
   unsigned long long int per_completion_queue_len;
