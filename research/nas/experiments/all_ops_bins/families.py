@@ -1,13 +1,13 @@
 """Concrete-family batching choices for the existing Qwen-style graph.
 
 The host receives family IDs, never guesses from a TaskType or tensor width.
-That distinction keeps the final RMSNorm ordinary while transformer RMSNorms
-can be binned. All modes name the same families, so operation IDs stay stable.
+Each RMSNorm uses its own weights and bin, including the final readout norm.
+All modes name the same families, so operation IDs stay stable.
 """
 import os
 import re
 
-NEW_KINDS = ('norm', 'topk', 'embedding', 'add', 'silu', 'sum', 'router', 'attention')
+NEW_KINDS = ('norm', 'topk', 'embedding', 'add', 'silu', 'sum', 'router', 'attention', 'lm_head')
 MODES = {
     'baseline': set(),
     'norm': {'norm'},
@@ -15,7 +15,7 @@ MODES = {
     'norm_topk': {'norm', 'topk'},
     'all': set(NEW_KINDS),
 }
-READOUT = {'last_hidden', 'readout_norm', 'readout_logits', 'predicted_tokens'}
+READOUT = {'readout_norm': 'norm', 'readout_logits': 'lm_head', 'predicted_tokens': 'ordinary'}
 PROJECTIONS = {'gate_up': 0, 'down': 1, 'qkv': 2, 'projected': 3}
 ROW_KINDS = {
     'input_norm': 'norm', 'post_norm': 'norm',
@@ -45,13 +45,21 @@ def configure_families(graph, mode, layers, *, dense_batching='both'):
             raise ValueError('One native family names different output allocations')
         row['data_ids'].append(data_id)
 
+    readout_kinds = READOUT
+    if any(row['name'] == 'last_hidden' for row in families.values()):
+        # Older graphs gather to one row per slot before the readout. Their
+        # final tasks keep those slot-indexed bindings and run as ordinary tasks.
+        readout_kinds = dict.fromkeys(('last_hidden', *READOUT), 'ordinary')
+
     additions, manifest = [], []
     seen_readout = set()
     for family_id, row in sorted(families.items()):
         name = row['name']
         layer, kind, enabled, op_id = -1, 'ordinary', False, None
-        if name in READOUT:
+        if name in readout_kinds:
             seen_readout.add(name)
+            kind = readout_kinds[name]
+            enabled = kind in MODES[mode]
         elif name == 'embedded':
             kind = 'embedding'
             enabled = kind in MODES[mode]
@@ -77,13 +85,10 @@ def configure_families(graph, mode, layers, *, dense_batching='both'):
         manifest.append(dict(row, layer=layer, kind=kind, enabled=enabled,
                              op_id=op_id, execution='binned' if enabled else 'ordinary'))
 
-    required = {'readout_norm', 'readout_logits', 'predicted_tokens'}
-    if not required <= seen_readout:
-        raise ValueError('The all-ops harness must retain its ordinary readout families')
-    for row in manifest:
-        if row['name'] in READOUT:
-            assert row['op_id'] is None and row['execution'] == 'ordinary'
+    if seen_readout != readout_kinds.keys():
+        raise ValueError('The all-ops harness requires final norm, LM head, and argmax')
     os.environ['MIRAGE_BATCH_FAMILIES'] = ','.join(additions)
     return dict(mode=mode, dense_batching=dense_batching,
                 setting=os.environ['MIRAGE_BATCH_FAMILIES'], families=manifest,
-                ordinary_readout=sorted(seen_readout))
+                ordinary_readout=sorted(row['name'] for row in manifest
+                                        if row['name'] in readout_kinds and not row['enabled']))

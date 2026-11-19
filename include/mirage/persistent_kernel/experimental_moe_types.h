@@ -111,7 +111,8 @@ enum ExperimentalBatchKind : uint32_t {
   EXPERIMENTAL_BATCH_WEIGHTED_SUM = 9,
   EXPERIMENTAL_BATCH_ROUTER = 10,
   EXPERIMENTAL_BATCH_ATTENTION = 11,
-  EXPERIMENTAL_BATCH_KINDS = NAS_BATCH_ALL_OPS ? 12 : 4,
+  EXPERIMENTAL_BATCH_LM_HEAD = 12,
+  EXPERIMENTAL_BATCH_KINDS = NAS_BATCH_ALL_OPS ? 13 : 4,
 };
 #ifndef NAS_MOE_LAYERS
 #define NAS_MOE_LAYERS 1
@@ -164,16 +165,29 @@ constexpr uint32_t EXPERIMENTAL_MOE_I = NAS_MOE_I;
 #ifndef NAS_DENSE_WO_N
 #define NAS_DENSE_WO_N NAS_MOE_H
 #endif
+// A marked LM head supplies its actual [vocab, hidden] weight shape. The
+// unused default shares the W_O instantiation in graphs without a readout.
+#ifndef NAS_DENSE_LM_K
+#define NAS_DENSE_LM_K NAS_DENSE_WO_K
+#endif
+#ifndef NAS_DENSE_LM_N
+#define NAS_DENSE_LM_N NAS_DENSE_WO_N
+#endif
 constexpr uint32_t EXPERIMENTAL_DENSE_QKV_K = NAS_DENSE_QKV_K;
 constexpr uint32_t EXPERIMENTAL_DENSE_QKV_N = NAS_DENSE_QKV_N;
 constexpr uint32_t EXPERIMENTAL_DENSE_WO_K = NAS_DENSE_WO_K;
 constexpr uint32_t EXPERIMENTAL_DENSE_WO_N = NAS_DENSE_WO_N;
+constexpr uint32_t EXPERIMENTAL_DENSE_LM_K = NAS_DENSE_LM_K;
+constexpr uint32_t EXPERIMENTAL_DENSE_LM_N = NAS_DENSE_LM_N;
 static_assert(EXPERIMENTAL_DENSE_QKV_K > 0 && EXPERIMENTAL_DENSE_QKV_N > 0 &&
                   EXPERIMENTAL_DENSE_WO_K > 0 && EXPERIMENTAL_DENSE_WO_N > 0 &&
+                  EXPERIMENTAL_DENSE_LM_K > 0 && EXPERIMENTAL_DENSE_LM_N > 0 &&
                   EXPERIMENTAL_DENSE_QKV_K % 64 == 0 &&
                   EXPERIMENTAL_DENSE_QKV_N % 64 == 0 &&
                   EXPERIMENTAL_DENSE_WO_K % 64 == 0 &&
-                  EXPERIMENTAL_DENSE_WO_N % 64 == 0,
+                  EXPERIMENTAL_DENSE_WO_N % 64 == 0 &&
+                  EXPERIMENTAL_DENSE_LM_K % 64 == 0 &&
+                  EXPERIMENTAL_DENSE_LM_N % 64 == 0,
               "Compact dense projections require positive 64-aligned K/N");
 constexpr uint32_t EXPERIMENTAL_MOE_ITEM_TAG = 0x80000000u;
 
@@ -188,7 +202,7 @@ NAS_BATCH_INLINE bool experimental_moe_is_expert_projection(uint32_t kind) {
 NAS_BATCH_INLINE bool experimental_moe_is_projection(uint32_t kind) {
   return experimental_moe_is_expert_projection(kind) ||
          kind == EXPERIMENTAL_BATCH_QKV || kind == EXPERIMENTAL_BATCH_WO ||
-         kind == EXPERIMENTAL_BATCH_ROUTER;
+         kind == EXPERIMENTAL_BATCH_ROUTER || kind == EXPERIMENTAL_BATCH_LM_HEAD;
 }
 // A KV head owns the slot's entire active chunk. Other families enqueue
 // token positions individually. The attention kernel still sees active_rows.

@@ -320,7 +320,10 @@ void register_mugraph(
     bool const slot_silu = task_type == TASK_SILU_MUL && input_ops.size() == 1 &&
         input_ops[0]->dtensor.num_dims == 3 && input_ops[0]->input_map.x == 0 &&
         input_ops[0]->input_map.y == -1;
-    bool const slot_rows = slot_gather || slot_silu ||
+    // A chunked argmax reads the slot's live row count to select one logits row.
+    bool const chunk_argmax = task_type == TASK_ARGMAX_ROW &&
+        input_ops[0]->output_tensors[0].dim[0] > 1;
+    bool const slot_rows = slot_gather || slot_silu || chunk_argmax ||
         task_type == TASK_MOE_TOPK_ROW || task_type == TASK_MOE_WEIGHTED_SUM ||
         task_type == TASK_ATTENTION_SLOT_HOPPER;
     if (slot_rows && bgraph.grid_dim.x > 32768u)

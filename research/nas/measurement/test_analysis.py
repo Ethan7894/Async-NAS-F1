@@ -112,6 +112,18 @@ class DenseWorkAccounting(unittest.TestCase):
         self.assertEqual(rows['last_hidden']['prefill_rows'], 3)
         self.assertEqual(rows['last_hidden']['decode_rows'], 3)
 
+    def test_chunk_readout_counts_active_tokens_and_one_argmax_per_pass(self):
+        records, mapping, _ = self.fixture('both')
+        for name, expected_rows in [('readout_norm', 15), ('readout_logits', 15),
+                                    ('predicted_tokens', 6)]:
+            with self.subTest(operator=name):
+                # Reuse the same six passes, including three four-token chunks.
+                current = [dict(node, operator=name) if node['operator'] == 'last_hidden'
+                           else node for node in mapping]
+                timings = operator_timings(records, current)
+                row = next(row for row in timings if row['operator'] == name)
+                self.assertEqual(row['useful_rows'], expected_rows)
+
     def test_diagnostics_preserve_overflow_and_worker_count_checks(self):
         records, mapping, lifecycle = self.fixture('both')
         for index, record in enumerate(records):

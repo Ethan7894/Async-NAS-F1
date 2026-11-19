@@ -10,14 +10,16 @@ families = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(families)
 
 
-def graph(layers):
+def graph(layers, *, gather_last=False):
     names = ['embedded']
     for layer in range(layers):
         names += [f'layer{layer}_{name}' for name in (
             'input_norm', 'qkv', 'attention', 'projected', 'attention_residual',
             'post_norm', 'router_logits', 'routing_weights', 'gate_up',
             'activated', 'down', 'combined', 'final')]
-    names += ['last_hidden', 'readout_norm', 'readout_logits', 'predicted_tokens']
+    if gather_last:
+        names.append('last_hidden')
+    names += ['readout_norm', 'readout_logits', 'predicted_tokens']
     return {'all_data': [dict(resident_task_id=family,
                               outputs=[{'base_ptr': name}])
                          for family, name in enumerate(names) for slot in range(16)]}
@@ -33,7 +35,7 @@ class FamilyManifestTests(unittest.TestCase):
         else:
             os.environ['MIRAGE_BATCH_FAMILIES'] = self.previous
 
-    def test_modes_preserve_ids_and_ordinary_readout(self):
+    def test_modes_preserve_ids_and_bind_readout_by_family(self):
         expected = None
         for mode in families.MODES:
             manifest = families.configure_families(graph(2), mode, 2)
@@ -42,7 +44,7 @@ class FamilyManifestTests(unittest.TestCase):
                 self.assertEqual(ids, expected)
             expected = ids
             for row in manifest['families']:
-                if row['name'] in families.READOUT:
+                if row['name'] == 'predicted_tokens':
                     self.assertFalse(row['enabled'])
                     self.assertIsNone(row['op_id'])
                 if row['kind'] == 'norm':
@@ -51,11 +53,25 @@ class FamilyManifestTests(unittest.TestCase):
             self.assertEqual(named['layer0_gate_up'], 0)
             self.assertEqual(named['layer1_projected'], 7)
             self.assertNotEqual(named['layer0_input_norm'], named['layer0_post_norm'])
+            self.assertNotEqual(named['readout_norm'], named['layer0_input_norm'])
+            self.assertNotEqual(named['readout_logits'], named['readout_norm'])
+            lm_head = next(r for r in manifest['families'] if r['name'] == 'readout_logits')
+            self.assertEqual(lm_head['kind'], 'lm_head')
+            self.assertEqual(lm_head['enabled'], mode == 'all')
+            if mode == 'all':
+                self.assertEqual(manifest['ordinary_readout'], ['predicted_tokens'])
 
     def test_48_layers_exceed_old_trace_identity(self):
         manifest = families.configure_families(graph(48), 'all', 48)
         self.assertGreater(max(r['op_id'] or 0 for r in manifest['families']), 255)
-        self.assertEqual(sum(r['kind'] == 'norm' for r in manifest['families']), 96)
+        self.assertEqual(sum(r['kind'] == 'norm' for r in manifest['families']), 97)
+
+    def test_explicit_gather_keeps_the_old_slot_indexed_readout(self):
+        manifest = families.configure_families(graph(2, gather_last=True), 'all', 2)
+        self.assertEqual(manifest['ordinary_readout'],
+                         ['last_hidden', 'predicted_tokens', 'readout_logits', 'readout_norm'])
+        self.assertTrue(all(row['op_id'] is None for row in manifest['families']
+                            if row['name'] in manifest['ordinary_readout']))
 
     def test_unknown_family_fails(self):
         native = graph(2)

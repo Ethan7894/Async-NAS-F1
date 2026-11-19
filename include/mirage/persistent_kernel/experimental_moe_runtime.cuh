@@ -691,6 +691,11 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
               op.weight_map, op.input, batch.routing, batch.mask,
               op.output, batch.input_rows, batch.count, batch.output_rows);
           break;
+        case EXPERIMENTAL_BATCH_LM_HEAD:
+          nas_moe_probe::dense_linear<EXPERIMENTAL_DENSE_LM_K, EXPERIMENTAL_DENSE_LM_N>(
+              op.weight_map, op.input, batch.routing, batch.mask,
+              op.output, batch.input_rows, batch.count, batch.output_rows);
+          break;
         case EXPERIMENTAL_BATCH_ATTENTION:
           // Each call uses one slot's private cache and all its active tokens
           // for this KV head. All threads run the same calls in FIFO order.

@@ -166,7 +166,11 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
       int64_t predicted = config.context_predicted_tokens[slot];
       require_request_slot_invariant(predicted >= 0);
       config.context_generated_tokens[output_row] = predicted;
-      save_output(config.context_slot_outputs + size_t(slot) * config.context_output_width,
+      // A chunk-wide hidden buffer still contains all the token rows. Save
+      // the one whose logits produced this prediction, before reusing the slot.
+      size_t hidden_row = size_t(slot) * config.context_output_rows_per_slot;
+      if (config.context_output_rows_per_slot > 1) hidden_row += rows - 1;
+      save_output(config.context_slot_outputs + hidden_row * config.context_output_width,
                   config.context_saved_outputs + size_t(output_row) * config.context_output_width,
                   config.context_output_width);
       config.decode_generated_lengths[request] = generated + 1;
@@ -824,6 +828,9 @@ static void validate_context_io_bindings(
   if (native_prefill && (c.prefill_chunk_capacity != chunk_rows ||
       c.num_decode_requests < 0 || !c.context_input_is_int64))
     throw std::runtime_error("Native prefill requires a request queue and matching compiled chunk capacity");
+  if (c.context_output_rows_per_slot != 1 &&
+      (!native_prefill || c.context_output_rows_per_slot != chunk_rows))
+    throw std::runtime_error("ContextIO hidden outputs must provide one row or a full prefill chunk per slot");
   if (chunk_rows > 1 && !native_prefill &&
       (!c.context_input_is_int64 || c.num_contexts != c.num_request_slots ||
        c.context_sequence_length != 1 || c.context_prefix_length != 0 ||
@@ -845,11 +852,12 @@ static void validate_context_io_bindings(
                       reinterpret_cast<uintptr_t>(c.context_predicted_tokens),
                       reinterpret_cast<uintptr_t>(c.context_generated_tokens)};
   size_t input_element_bytes = c.context_input_is_int64 ? sizeof(int64_t) : sizeof(__nv_bfloat16);
-  size_t row[] = {size_t(slot_input_width) * input_element_bytes,
-                 size_t(c.context_output_width) * sizeof(__nv_bfloat16)};
+  size_t saved_row_bytes = size_t(c.context_output_width) * sizeof(__nv_bfloat16);
+  size_t slot_bytes[] = {size_t(slot_input_width) * input_element_bytes,
+                         size_t(c.context_output_rows_per_slot) * saved_row_bytes};
   size_t bytes[] = {size_t(c.num_contexts) * c.context_input_width * input_element_bytes,
-                    size_t(c.num_contexts) * row[1],
-                    size_t(c.num_request_slots) * row[0], size_t(c.num_request_slots) * row[1],
+                    size_t(c.num_contexts) * saved_row_bytes,
+                    size_t(c.num_request_slots) * slot_bytes[0], size_t(c.num_request_slots) * slot_bytes[1],
                     size_t(c.num_request_slots) * sizeof(int64_t),
                     size_t(c.num_contexts) * sizeof(int64_t)};
   auto overlaps = [](uintptr_t a, size_t n, uintptr_t b, size_t m) {
@@ -870,12 +878,9 @@ static void validate_context_io_bindings(
   for (size_t d = 0; d < data.size(); d++) {
     auto const &task = tasks[data[d].resident_task_id];
     bool const gather = task.task_type == TASK_IDENTITY;
-    bool const reads_live_count = gather || task.task_type == TASK_ATTENTION_SLOT_HOPPER ||
+    bool reads_live_count = gather || task.task_type == TASK_ATTENTION_SLOT_HOPPER ||
         task.task_type == TASK_MOE_TOPK_ROW || task.task_type == TASK_SILU_MUL ||
         task.task_type == TASK_MOE_WEIGHTED_SUM;
-    if (native_prefill && reads_live_count &&
-        (slots[d] > INT16_MAX || data[d].task_metadata.request_id != static_cast<int>(slots[d])))
-      throw std::runtime_error("Chunk-aware task metadata must identify its owning slot");
     if (gather) {
       if (!native_prefill || task.num_inputs != 1 || task.num_outputs != 1)
         throw std::runtime_error("Slot identity is reserved for the native-prefill last-row gather");
@@ -920,8 +925,8 @@ static void validate_context_io_bindings(
       auto const &input = data[d].inputs[0];
       auto const &output = data[d].outputs[0];
       bool embedding = task.task_type == TASK_EMBEDDING_INPUT;
-      // The one-row readout after gather intentionally has a smaller local
-      // batch. Earlier chunk operators keep P-row geometry in the native DAG.
+      // A graph with an explicit last-row gather can still bind a one-row
+      // readout. The chunk-wide readout binds P rows like the decoder layers.
       int const rows = native_prefill && !embedding && output.num_dims == 2 &&
           output.dim[0] == 1 ? 1 : chunk_rows;
       bool input_shape = embedding
@@ -933,21 +938,26 @@ static void validate_context_io_bindings(
     if (task.task_type == TASK_ARGMAX_ROW) {
       if (chunk_rows > 1 && !native_prefill)
         throw std::runtime_error("Fixed chunk prefill stops before readout; argmax is not supported");
-      // The row kernel uses only descriptor pointers and reads exactly one
-      // vocabulary row. Its scalar token output is captured before slot reuse.
       if (task.num_inputs != 1 || task.num_outputs != 1)
         throw std::runtime_error("Slot argmax requires one input and one output");
       auto const &input = data[d].inputs[0];
       auto const &output = data[d].outputs[0];
       if (input.base_ptr == nullptr || input.data_type != mirage::type::DT_BFLOAT16 ||
-          input.num_dims != 2 || input.dim[0] != 1 || input.dim[1] <= 0 ||
+          input.num_dims != 2 || (input.dim[0] != 1 && input.dim[0] != chunk_rows) ||
+          input.dim[1] <= 0 ||
           input.stride[0] != input.dim[1] || input.stride[1] != 1)
-        throw std::runtime_error("Slot argmax requires a contiguous BF16 [1,V] input");
+        throw std::runtime_error("Slot argmax requires a contiguous BF16 [P,V] or [1,V] input");
       if (output.base_ptr == nullptr || output.data_type != mirage::type::DT_INT64 ||
           output.num_dims != 2 || output.dim[0] != 1 || output.dim[1] != 1 ||
           output.stride[0] != 1 || output.stride[1] != 1)
         throw std::runtime_error("Slot argmax requires a contiguous int64 [1,1] output");
+      // A legacy one-row readout has already selected its token. Only the
+      // chunked variant reads slot_chunk_rows through the task's slot ID.
+      reads_live_count = input.dim[0] > 1;
     }
+    if (native_prefill && reads_live_count &&
+        (slots[d] > INT16_MAX || data[d].task_metadata.request_id != static_cast<int>(slots[d])))
+      throw std::runtime_error("Chunk-aware task metadata must identify its owning slot");
     auto check = [&](TensorDesc const &t, bool output, int index) {
       // Routing owns R FP32 weights and an int32 rank row. The weighted sum
       // reads those same weights after every W2 branch has finished. Permit
@@ -1001,9 +1011,9 @@ static void validate_context_io_bindings(
                                  ? mirage::type::DT_INT64 : mirage::type::DT_BFLOAT16;
         if (t.data_type != expected_type)
           throw std::runtime_error("Context task view dtype disagrees with its slot buffer");
-        if (ptr != base[i] + size_t(slots[d]) * row[which] ||
-            length != row[which] || span != elements || (i == 2 && output))
-          throw std::runtime_error("Context task view must be the owning slot's full contiguous row");
+        if (ptr != base[i] + size_t(slots[d]) * slot_bytes[which] ||
+            length != slot_bytes[which] || span != elements || (i == 2 && output))
+          throw std::runtime_error("Context task view must cover the owning slot's contiguous storage");
         if (i == 2 && !output) {
           reads_input[slots[d]] = true;
           if (autoregressive || chunk_rows > 1) {
@@ -1139,7 +1149,8 @@ static void validate_decode_request_bindings(
       range(c.context_inputs, rows * sizeof(int64_t)),
       range(c.context_saved_outputs, rows * c.context_output_width * sizeof(__nv_bfloat16)),
       range(c.context_slot_inputs, ns * (native_prefill ? NAS_PREFILL_CHUNK_ROWS : 1) * sizeof(int64_t)),
-      range(c.context_slot_outputs, ns * c.context_output_width * sizeof(__nv_bfloat16)),
+      range(c.context_slot_outputs, ns * c.context_output_rows_per_slot *
+                                    c.context_output_width * sizeof(__nv_bfloat16)),
       range(c.context_predicted_tokens, ns * sizeof(int64_t)),
       range(c.context_generated_tokens, rows * sizeof(int64_t))};
   std::vector<std::vector<bool>> seen;

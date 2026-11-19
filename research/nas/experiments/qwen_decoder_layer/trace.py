@@ -105,8 +105,8 @@ def export_trace(buffer, graph, mapping, contexts, out, expected_experts=None, l
         saved = details["saved"][slot, epoch]
         context = admission[6]
         ids = graph["request_slots"][slot]["data_ids"]
-        # All added readout tasks are ordinary tasks. Their completion must
-        # precede the save, just like every decoder task in this slot epoch.
+        # Every logical readout task, including the terminal argmax, completes
+        # before the runtime saves this slot's prediction.
         first = min(details["starts"][epoch, d][0]
                     for d in ids if (epoch, d) in details["starts"])
         done = max(details["logical"][epoch, d][1] for d in ids)

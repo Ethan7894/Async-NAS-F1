@@ -48,6 +48,7 @@ static char const *experimental_batch_kind_name(uint32_t kind) {
     case EXPERIMENTAL_BATCH_WEIGHTED_SUM: return "sum";
     case EXPERIMENTAL_BATCH_ROUTER: return "router";
     case EXPERIMENTAL_BATCH_ATTENTION: return "attention";
+    case EXPERIMENTAL_BATCH_LM_HEAD: return "lm_head";
     default: return "unknown";
   }
 }
@@ -109,7 +110,8 @@ static bool experimental_batch_type_matches(uint32_t kind, TaskType type) {
     case EXPERIMENTAL_BATCH_ADD: return type == TASK_ELEMENTWISE_ADD_SM100;
     case EXPERIMENTAL_BATCH_SILU: return type == TASK_SILU_MUL;
     case EXPERIMENTAL_BATCH_WEIGHTED_SUM: return type == TASK_MOE_WEIGHTED_SUM;
-    case EXPERIMENTAL_BATCH_ROUTER: return type == TASK_LINEAR_SWAPAB_HOPPER;
+    case EXPERIMENTAL_BATCH_ROUTER:
+    case EXPERIMENTAL_BATCH_LM_HEAD: return type == TASK_LINEAR_SWAPAB_HOPPER;
     case EXPERIMENTAL_BATCH_ATTENTION: return type == TASK_ATTENTION_SLOT_HOPPER;
     default: return experimental_moe_kind(type) == static_cast<int>(kind);
   }
@@ -267,14 +269,16 @@ static void init_experimental_moe(
     family_to_op.emplace(family.family, op_id);
     auto &op = host.operators[op_id];
     op.kind = family.kind;
-    op.layer_id = static_cast<uint32_t>(family.layer); // UINT32_MAX means non-layer embedding.
+    op.layer_id = static_cast<uint32_t>(family.layer); // UINT32_MAX for embedding and final readout.
     op.resident_task_id = family.family;
     op.present = 1;
     op.enabled = family.enabled;
     op.num_experts = 1;
     op.num_branches = 1;
-    op.threshold = row_rows;
-    op.timeout_ns = 1000ull * row_us;
+    // The LM head uses the dense projection policy and the same indexed GEMM.
+    bool const lm_head = family.kind == EXPERIMENTAL_BATCH_LM_HEAD;
+    op.threshold = lm_head ? dense_rows : row_rows;
+    op.timeout_ns = 1000ull * (lm_head ? dense_us : row_us);
     op.epsilon = 1e-6f; // Same fixed epsilon as the registered ordinary RMSNorm.
   }
   std::vector<std::vector<uint32_t>> count(host.num_operators,
@@ -329,6 +333,8 @@ static void init_experimental_moe(
       bool moe = op.kind == EXPERIMENTAL_BATCH_W13 || op.kind == EXPERIMENTAL_BATCH_W2;
       if (op.kind == EXPERIMENTAL_BATCH_ROUTER) {
         op.input_width = H; op.output_width = E;
+      } else if (op.kind == EXPERIMENTAL_BATCH_LM_HEAD) {
+        op.input_width = EXPERIMENTAL_DENSE_LM_K; op.output_width = EXPERIMENTAL_DENSE_LM_N;
       }
       int K = op.input_width, N = op.output_width;
       auto const &w = data[d].inputs[1];
@@ -461,7 +467,7 @@ static void init_experimental_moe(
     throw std::runtime_error("W_O batching requested without a marked W_O operation");
 
   // Only matrix projections consume a TMA weight map. Row adapters retain named
-  // pointers with their real types; ordinary readout has no operation binding.
+  // pointers with their real types.
   for (uint32_t op_id = 0; op_id < host.num_operators; ++op_id) {
     auto &op = host.operators[op_id];
     if (!op.present) continue;

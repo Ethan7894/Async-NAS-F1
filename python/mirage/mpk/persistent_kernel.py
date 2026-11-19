@@ -130,6 +130,7 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
   config.context_sequence_length = 0;
   config.context_prefix_length = 0;
   config.context_input_width = config.context_output_width = 0;
+  config.context_output_rows_per_slot = 1;
   config.context_inputs = config.context_slot_inputs = nullptr;
   config.context_saved_outputs = nullptr;
   config.context_slot_outputs = nullptr;
@@ -147,7 +148,7 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
     unsigned long long prefix_lengths = 0, generated_lengths = 0;
     unsigned long long prompt_lengths = 0;
     PyObject *cache_bindings = Py_None;
-    if (!PyArg_ParseTuple(context_io, "KKKKiiii|iiKKiKKOiK", &inputs, &saved, &slot_inputs,
+    if (!PyArg_ParseTuple(context_io, "KKKKiiii|iiKKiKKOiKi", &inputs, &saved, &slot_inputs,
                           &slot_outputs, &config.num_contexts,
                           &config.context_input_width, &config.context_output_width,
                           &config.context_input_is_int64,
@@ -155,7 +156,8 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
                           &predicted_tokens, &generated_tokens,
                           &config.num_decode_requests, &prefix_lengths,
                           &generated_lengths, &cache_bindings,
-                          &config.prefill_chunk_capacity, &prompt_lengths))
+                          &config.prefill_chunk_capacity, &prompt_lengths,
+                          &config.context_output_rows_per_slot))
       return NULL;
     config.context_inputs = reinterpret_cast<void const *>(inputs);
     config.context_saved_outputs = reinterpret_cast<__nv_bfloat16 *>(saved);
@@ -2892,8 +2894,8 @@ class PersistentKernel:
         and N divisible by 64. The default still shards output features.
 
         batch_kind marks a row or chunk projection for optional runtime batching:
-        "qkv" or "attention_projection". Both markers retain the same real
-        linear kernel when batching is disabled. They do not alter edges.
+        "qkv", "attention_projection", or "lm_head". Each marker retains
+        the ordinary linear kernel when batching is disabled.
         All marked projections of one kind must use the same (K, N) shape.
 
         chunk_rows_per_task=P instead gives each task P contiguous rows with
@@ -2907,8 +2909,8 @@ class PersistentKernel:
                 raise ValueError("Choose one_row_per_task or chunk_rows_per_task, not both")
             if self.task_graph_mode != "resident_data":
                 raise ValueError("Chunk linear requires resident_data")
-        if batch_kind not in (None, "qkv", "attention_projection"):
-            raise ValueError("batch_kind must be None, 'qkv', or 'attention_projection'")
+        if batch_kind not in (None, "qkv", "attention_projection", "lm_head"):
+            raise ValueError("batch_kind must be None, 'qkv', 'attention_projection', or 'lm_head'")
         if batch_kind is not None and self.task_graph_mode != "resident_data":
             raise ValueError("Projection batching markers require resident_data")
         if batch_kind is not None and not row_partitioned:
@@ -2978,7 +2980,9 @@ class PersistentKernel:
         elif self.target_cc >= 100 and self.target_cc < 120:
             self.kn_graph.register_task(tb_graph, "linear_sm100")
         elif self.target_cc >= 90 and self.target_cc < 100:
-            name = {None: "linear_swapAB_hopper",
+            # The concrete-family manifest identifies the LM head. Its marker
+            # here supplies the dense worker's compile-time vocabulary width.
+            name = {None: "linear_swapAB_hopper", "lm_head": "linear_swapAB_hopper",
                     "qkv": "linear_qkv_hopper",
                     "attention_projection": "linear_wo_hopper"}[batch_kind]
             self.kn_graph.register_task(tb_graph, name)
@@ -3183,20 +3187,22 @@ class PersistentKernel:
     def argmax_row_layer(
         self, input: DTensor, output: DTensor,
         grid_dim: tuple, block_dim: tuple = (256, 1, 1),
+        *, chunk_rows_per_task: int = 1,
     ):
-        """One greedy token per private row, with the lowest index winning ties.
+        """Write one token per slot, with the lowest vocabulary index winning ties.
 
-        BF16 logits[S,V] remain read-only; output[S,1] contains int64 token IDs.
-        Each task consumes exactly one descriptor-owned row, without reading
-        the global batch's active-token count or modifying token/KV metadata.
+        Each slot owns P consecutive rows in logits[S*P,V]. Its last active
+        row supplies the prediction: P-1 for full prefill, zero for decode.
+        The output token_ids[S,1] always has a single row per slot.
         """
         if self.target_cc != 90 or self.task_graph_mode != "resident_data":
             raise ValueError("Row argmax currently requires Hopper resident_data")
-        if (input.num_dims != 2 or output.num_dims != 2
-                or input.dim(0) <= 0 or input.dim(1) <= 0
-                or output.dim(0) != input.dim(0) or output.dim(1) != 1):
-            raise ValueError("Row argmax expects logits[S,V] and token_ids[S,1]")
-        if tuple(grid_dim) != (input.dim(0), 1, 1) or tuple(block_dim) != (256, 1, 1):
+        if input.num_dims != 2 or output.num_dims != 2 or input.dim(1) <= 0:
+            raise ValueError("Row argmax expects logits[S*P,V] and token_ids[S,1]")
+        slots = self._chunk_slot_count(input.dim(0), chunk_rows_per_task)
+        if output.dim(0) != slots or output.dim(1) != 1:
+            raise ValueError("Row argmax requires one output token per slot")
+        if tuple(grid_dim) != (slots, 1, 1) or tuple(block_dim) != (256, 1, 1):
             raise ValueError("Row argmax requires grid=(S,1,1), block=(256,1,1)")
         for tensor, dtype in ((input, bfloat16), (output, int64)):
             _, strides = self.kn_graph.cygraph.get_input_dtensor_shape_and_stride(tensor)
@@ -3910,6 +3916,8 @@ class PersistentKernel:
         Outputs are contiguous CUDA BF16 matrices. Inputs can be BF16 vectors
         or int64 token IDs. Native prefill uses inputs[N*64,1] and slot_inputs[S,P];
         each request's prompt occupies the start of its 64-row reservation.
+        Its hidden-output source can be [S,H] or [S*P,H]. Both save one
+        hidden vector per accepted prediction.
         Other modes use the same input width in queued and working tensors.
         Native initialization also checks these addresses against the graph.
         """
@@ -3943,12 +3951,14 @@ class PersistentKernel:
         slot_input_width = chunk_size if prefill else input_width
         output_width = saved.shape[1]
         slots = max(self._data_slot_ids) + 1
+        output_row_counts = (slots, slots * chunk_size) if prefill else (slots,)
         if (saved.shape[0] != count or slot_inputs.shape != (slots, slot_input_width)
-                or slot_outputs.shape != (slots, output_width)
+                or slot_outputs.shape[0] not in output_row_counts or slot_outputs.shape[1] != output_width
                 or not 0 <= count <= 0x7fffffff
                 or not 0 < input_width <= 0x7fffffff or not 0 < output_width <= 0x7fffffff
                 or slots > self.max_num_batched_requests):
-            raise ValueError("Expected matching ContextIO rows/widths and slot tensors; native prefill uses slot_inputs[S,P]")
+            raise ValueError("ContextIO needs matching widths and per-slot buffers. Native prefill "
+                             "accepts slot_inputs[S,P] and slot_outputs[S,H] or [S*P,H].")
         ranges = [(t.data_ptr(), t.data_ptr() + t.numel() * t.element_size()) for t in buffers]
         for i, (begin, end) in enumerate(ranges):
             if any(begin < other_end and other_begin < end
@@ -4094,6 +4104,11 @@ class PersistentKernel:
         # Reuse the request queue tuple; native prompts have no imported KV.
         self._context_request_arguments = (count, 0, lengths.data_ptr(), [],
                                            capacity, prompts.data_ptr())
+        _, _, slot_inputs, slot_outputs = self._context_io
+        output_rows_per_slot = slot_outputs.shape[0] // slot_inputs.shape[0]
+        # One row is the launcher's default for existing gathered outputs.
+        if output_rows_per_slot > 1:
+            self._context_request_arguments += (output_rows_per_slot,)
         return (*context_io, 0, 0)
 
     def _bind_context_autoregressive(self, context_io, buffers):
@@ -4296,7 +4311,8 @@ class PersistentKernel:
             cc_cmd.append(f"-DNAS_RESIDENT_ONLINE_MAX_REQUESTS={self._resident_online_max_requests}")
         # Derive dense geometry from the graph; model builders only mark kinds.
         for kind, prefix in (("qkv", "NAS_DENSE_QKV"),
-                             ("attention_projection", "NAS_DENSE_WO")):
+                             ("attention_projection", "NAS_DENSE_WO"),
+                             ("lm_head", "NAS_DENSE_LM")):
             if kind in self._dense_projection_shapes:
                 k, n = self._dense_projection_shapes[kind]
                 cc_cmd.extend((f"-D{prefix}_K={k}", f"-D{prefix}_N={n}"))

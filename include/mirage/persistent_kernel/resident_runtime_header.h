@@ -358,6 +358,9 @@ struct ResidentRuntimeConfig : public RuntimeConfig {
   int num_contexts = -1;
   int context_input_width = 0;
   int context_output_width = 0;
+  // Number of physical hidden rows per slot. A chunked readout exposes P,
+  // graphs that already gather their result expose one.
+  int context_output_rows_per_slot = 1;
   // BF16 rows retain the original interface. The scalar-ID option uses one
   // int64 per input row; output rows remain BF16 in both modes.
   int context_input_is_int64 = 0;
@@ -369,7 +372,7 @@ struct ResidentRuntimeConfig : public RuntimeConfig {
   void const *context_inputs = nullptr; // [num_contexts, input_width]
   __nv_bfloat16 *context_saved_outputs = nullptr; // [num_contexts, output_width]
   void *context_slot_inputs = nullptr; // [num_request_slots, input_width]
-  __nv_bfloat16 const *context_slot_outputs = nullptr; // [slots, output_width]
+  __nv_bfloat16 const *context_slot_outputs = nullptr; // [slots * output_rows_per_slot, output_width]
   // Optional greedy feedback for one bounded sequence per slot. Both pointers
   // are caller-owned; null keeps the existing preloaded-input behavior.
   // Only inputs[slot*T] seeds a sequence. Later input rows are not consumed.

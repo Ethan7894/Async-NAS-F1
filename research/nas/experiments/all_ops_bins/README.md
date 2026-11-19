@@ -2,8 +2,13 @@
 
 This isolated implementation extends the existing FIFO controller to named
 embedding, transformer RMSNorm, router, top-k, SiLU, weighted sum, residual-add,
-and joined-attention families. The graph still uses one DataId per family and
-slot. Ordinary final gather, final norm, LM head, and argmax are unchanged.
+and joined-attention families. The graph uses one DataId per family and slot.
+In `--mode all`, final RMSNorm and the LM head each have their own bin. For
+16 slots and chunk capacity 4, their output buffers have 64 rows. A full
+prefill chunk contributes four members and a decode pass contributes one.
+The ordinary argmax reads the last active logits row and writes one token ID
+per slot. ContextIO saves the corresponding pre-normalization hidden row
+directly from the final decoder layer.
 
 `baseline` means the preserved W13/W2/QKV/W_O binning with the newly named row
 families disabled. It is not native MPK. Every comparison mode uses the same
@@ -87,9 +92,11 @@ the full two-layer attention/MoE numerics are checked separately above.
 
 The harness builds `MIRAGE_BATCH_FAMILIES` from actual native family IDs before
 runtime initialization. Entries are `family_id:kind:layer:enabled`, for example
-`0:embedding:-1:1,1:norm:0:1`. `-1` denotes the non-layer embedding. All supported
+`0:embedding:-1:1,1:norm:0:1`. `-1` denotes a family outside the decoder layers,
+including the embedding, final norm, and LM head. All supported
 families are listed even when disabled, keeping operation IDs stable across
-modes. Readout families are omitted and retain `data_to_op_id=-1`.
+modes. Argmax retains `data_to_op_id=-1`. Final RMSNorm follows the row threshold
+and timeout. The LM head follows the dense projection threshold and timeout.
 
 Original projection IDs stay `4*layer + {W13=0,W2=1,QKV=2,W_O=3}`. Additional
 families are appended in native family order; two norms/adds in a layer get
@@ -137,7 +144,7 @@ executed. Do not interpret this command as a full-model performance result.
 
 ## Long-stack reference diagnostics
 
-`--layers 48` keeps the small synthetic dimensions while exercising 625 binned
+`--layers 48 --mode all` keeps the small synthetic dimensions while exercising 627 binned
 operation IDs (including IDs above 255). It does not load Qwen checkpoint weights.
 The default reference mode is strict. GPU outputs, the expected hidden vectors,
 and the raw device trace are saved before numerical validation, including when

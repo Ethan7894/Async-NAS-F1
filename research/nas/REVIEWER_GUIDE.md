@@ -186,9 +186,10 @@ prove which row owns a DataId.
 - **Fixed small cache/chunk contract.** The checked-in full-model path uses one
   64-position page, P=4, top-8, and full prompt chunks. Online tail handling is
   in the separate experiment. This is not a general paged-cache allocator.
-- **Not every operation has a bin.** RMSNorm, routing, attention, SiLU, reduction,
-  and readout remain ordinary tasks. Main-branch chunked QKV/W_O do too; the
-  dense branch changes those two projections only.
+- **Readout in all-ops mode.** Final RMSNorm and the LM head each have a bin
+  with one member per active token. Argmax is an ordinary task per slot. It
+  reads the logits for the last active token in that slot and writes the ID
+  used for autoregressive feedback. [Family settings](experiments/all_ops_bins/README.md)
 - **Paged attention is not supported** Since it is unsafe to access a CSR page table concurrently, so every requests gets a fixed KV cache of one page (64 tokens). The kv cache is updated in the multi head attention task. 
 
 

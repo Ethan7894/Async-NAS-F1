@@ -132,6 +132,16 @@ def compilation(args, output, trace, queue_size):
             save(output / 'compile_command.json', commands[-1])
 
 
+def norm(value, weight):
+    fp = value.float()
+    scale = (fp.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+    return ((fp * scale).bfloat16() * weight).bfloat16()
+
+
+def linear(value, weight):
+    return (value.float() @ weight.float().T).bfloat16()
+
+
 def reference(torch, packed, prompts):
     """Independent causal full-sequence evaluation after NAS has stopped.
 
@@ -145,11 +155,6 @@ def reference(torch, packed, prompts):
     for request, sequence in enumerate(sequences):
         ids[request, :len(sequence)] = torch.tensor(sequence, device='cuda')
     x = packed['embedding'][ids]
-    def norm(value, weight):
-        fp = value.float()
-        return ((fp * torch.rsqrt(fp.square().mean(-1, keepdim=True) + 1e-6)).bfloat16() * weight).bfloat16()
-    def linear(value, weight):
-        return (value.float() @ weight.float().T).bfloat16()
     causal = torch.ones((length, length), dtype=torch.bool, device='cuda').triu(1)
     for w in packed['layers']:
         pre = norm(x, w['input_norm'])
@@ -251,6 +256,10 @@ def main():
         mapping, validation = graph_code.validate_graph(graph, args.slots, LAYERS,
             readout=True, chunk_rows=P, joined_attention=True)
         manifest = configure_families(graph, args.mode, LAYERS)
+        binned_readout = [row['name'] for row in manifest['families']
+                          if row['enabled'] and row['name'] in graph_code.READOUT_STAGES]
+        if args.mode == 'all':
+            assert set(binned_readout) == {'readout_norm', 'readout_logits'}
         for name, value in [('native_graph.json', graph), ('mapping.json', mapping),
                             ('graph_validation.json', validation), ('families.json', manifest)]:
             save(out / name, value)
@@ -276,7 +285,7 @@ def main():
             worker_items_per_token_bound=per_token, total_work_bound=bound, queue_size=queue_size,
             attention='one item and one completion per descriptor, bounded above by one per KV head per consumed token'))
         with compilation(args, out, trace, queue_size):
-            pk.compile(context_io=(inputs, saved, buffers['slot_ids'], buffers['last_hidden']),
+            pk.compile(context_io=(inputs, saved, buffers['slot_ids'], buffers[f'layer{LAYERS-1}_final']),
                 context_chunk_size=P, context_prefill=(prompt_lengths, lengths),
                 context_autoregressive=(buffers['predicted_tokens'], generated), output_dir=str(out))
         status['compiled'] = True
@@ -284,6 +293,8 @@ def main():
         if args.compile_only:
             return
         expected_sequences, expected_hidden, expected_tokens = reference(torch, packed, prompts)
+        # Prefill consumes the whole prompt and decode consumes each prediction before EOS.
+        readout_token_rows = sum(len(seq) - 1 for seq in expected_sequences)
         torch.save(dict(sequences=expected_sequences, hidden=expected_hidden.cpu(),
                         predicted=expected_tokens.cpu()), out / 'reference.pt')
         reports, previous = [], None
@@ -318,6 +329,17 @@ def main():
                 torch.save(raw_trace[:records].clone(), out / f'raw_trace_trial{trial}.pt')
                 trace_report = export_trace(raw_trace, graph, mapping, manifest,
                     out / f'trace_trial{trial}', member_branches=max(R, KV_HEADS))
+                for name in binned_readout:
+                    family = trace_report['by_family'][name]
+                    assert family['selected_members'] == readout_token_rows, name
+            if args.mode == 'all':
+                # Each slot ran a full prompt chunk. On decode the binned stages update
+                # only row zero, so the other rows still hold their last prefill result.
+                # Check every vocabulary row, including rows argmax never reads.
+                wanted_norm = norm(buffers[f'layer{LAYERS-1}_final'], packed['readout']['norm'])
+                torch.testing.assert_close(buffers['readout_norm'], wanted_norm, rtol=5e-3, atol=1e-3)
+                wanted_logits = linear(buffers['readout_norm'], packed['readout']['lm_head'])
+                torch.testing.assert_close(buffers['readout_logits'], wanted_logits, rtol=5e-3, atol=1e-3)
             checks, errors, failures = [], [], []
             for request, prompt in enumerate(prompts):
                 count = EOS - prompt[-1]
@@ -364,7 +386,8 @@ def main():
                 generated_tokens=int(lengths.sum()),
                 invocation_ms=begin.elapsed_time(end), max_hidden_abs_error=max(errors),
                 numerical_tolerance=dict(rtol=5e-3, atol=1e-3),
-                exact_token_transition=True, ordinary_readout=True,
+                exact_token_transition=True, binned_readout=binned_readout,
+                readout_token_rows=readout_token_rows,
                 numerical_failures=failures, matched_baseline=bool(args.baseline))
             if trace_report is not None:
                 result['trace'] = trace_report

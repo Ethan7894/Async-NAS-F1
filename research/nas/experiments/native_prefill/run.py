@@ -132,7 +132,7 @@ def run(args):
         pk=make_kernel(mi,torch,args.slots,p,data['eos_token_id'])
         progress('generate_native_graph')
         buffers=demo.build_graph(pk,torch,weights,args.slots,48,readout=True,chunk_rows=p)
-        last_hidden=buffers['last_hidden'] if p>1 else buffers['layer47_final']
+        final_hidden=buffers['layer47_final']
         graph=json.loads(pk.generate_task_graph()['json_file'])
         pk.set_request_slots(demo.assign_slots(graph,buffers,args.slots))
         graph=json.loads(pk.generate_task_graph()['json_file'])
@@ -141,7 +141,8 @@ def run(args):
             save(name,value)
         # All captures are small and use the existing completion hook. Position
         # request*64+start identifies a pass; accepted outputs have separate indices.
-        source=dict(slot_ids=buffers['slot_ids'],predicted_tokens=buffers['predicted_tokens'],last_hidden=last_hidden)
+        source=dict(slot_ids=buffers['slot_ids'],predicted_tokens=buffers['predicted_tokens'],
+                    chunk_hidden=final_hidden.view(args.slots, p, demo.H))
         captures={name:torch.empty((contexts,*value.shape[1:]),dtype=value.dtype,device='cuda')
                   for name,value in source.items()}
         copies=torch.tensor([[value.data_ptr(),captures[name].data_ptr(),
@@ -173,7 +174,7 @@ def run(args):
         save('readonly_before.json',before)
         progress('compile_native_graph')
         with demo.compile_options(args,out,capture_io,None):
-            pk.compile(context_io=(inputs,saved_hidden,buffers['slot_ids'],last_hidden),
+            pk.compile(context_io=(inputs,saved_hidden,buffers['slot_ids'],final_hidden),
                 context_chunk_size=p,context_prefill=(prompt_lengths,lengths),
                 context_autoregressive=(buffers['predicted_tokens'],history),output_dir=str(out))
         progress('ready',compiled=True)
@@ -204,6 +205,11 @@ def run(args):
             torch.cuda.synchronize()
             progress('validate',executed=True,trial=trial)
             got={name:value.cpu() for name,value in captures.items()}
+            # Independently select the reference hidden row from the captured
+            # token IDs. Decode uses row zero even when a previous chunk filled P.
+            valid_rows = (got['slot_ids'] >= 0).sum(dim=1)
+            got['last_hidden'] = got.pop('chunk_hidden')[
+                torch.arange(contexts), valid_rows.clamp_min(1) - 1]
             generated=history.reshape(count,64).cpu()
             actual_lengths=lengths.cpu()
             saved=saved_hidden.cpu()

@@ -215,7 +215,7 @@ class ResidentModelRunner:
         with chdir(output), compile_options(output, work_capacity, control_capacity, slots, descriptors,
                                                 all_ops=all_ops_mode is not None):
             self.pk.compile(context_io=(self.inputs, self.saved_hidden, self.buffers['slot_ids'],
-                                        self.buffers['last_hidden']),
+                                        self.buffers['layer47_final']),
                 context_prefill=(self.prompt_lengths, self.generated_lengths), context_chunk_size=4,
                 context_autoregressive=(self.buffers['predicted_tokens'], self.history),
                 resident_online_max_requests=max_requests, output_dir=str(output))

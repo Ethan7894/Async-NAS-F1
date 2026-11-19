@@ -25,7 +25,7 @@ import tempfile
 P = 4
 SLOTS = 32
 PHYSICAL_ROWS = 16
-SHAPES = (("qkv", 2048, 5120), ("wo", 4096, 2048))
+SHAPES = (("qkv", 2048, 5120), ("wo", 4096, 2048), ("lm_head", 2048, 151936))
 SEED = 740
 # Inputs and weights are BF16; WGMMA accumulates in FP32 and stores BF16.
 # A BF16 rounding step is at most ~0.39% relative. The small absolute allowance
@@ -197,7 +197,8 @@ def run_gpu(library):
         assert torch.isfinite(reference).all().item()
         for name, descriptors, outputs in cases():
             check_case(torch, lib, f"{projection}/{name}", descriptors, outputs, x, weights, reference)
-    print("PASS: 10 GPU cases, each replayed twice; both real Qwen rectangular projections.", flush=True)
+    print(f"PASS: {len(SHAPES) * len(cases())} GPU cases across QKV, W_O, and the LM head, "
+          "each replayed twice.", flush=True)
 
 
 def main():

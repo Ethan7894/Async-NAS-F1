@@ -208,7 +208,7 @@ def run(args):
             pk = make_kernel(mi, torch, slots, p, data['eos_token_id'])
             buffers = demo.build_graph(pk, torch, weights, slots, 48, readout=True,
                                        chunk_rows=p, dense_markers=dense_markers)
-            last_hidden = buffers['last_hidden']
+            final_hidden = buffers['layer47_final']
             graph = json.loads(pk.generate_task_graph()['json_file'])
             pk.set_request_slots(demo.assign_slots(graph, buffers, slots))
             graph = json.loads(pk.generate_task_graph()['json_file'])
@@ -230,7 +230,7 @@ def run(args):
             # The selector argument stays unchanged; a dense suffix is only an
             # output label and must never be parsed as part of the policy.
             with compile_options(args, directory, pointers, variant):
-                pk.compile(context_io=(inputs,saved,buffers['slot_ids'],last_hidden),
+                pk.compile(context_io=(inputs,saved,buffers['slot_ids'],final_hidden),
                     context_chunk_size=p, context_prefill=(prompt_lengths,lengths),
                     context_autoregressive=(buffers['predicted_tokens'],history), output_dir=str(directory))
             save(directory/'final_compile_command.json', pk._compile_command)
@@ -330,7 +330,7 @@ def run(args):
             previous = (tokens.clone(), lens.clone())
             pk.finalize()
             pk = None
-            del buffers, probes, pointers, inputs, prompt_lengths, history, saved, lengths, last_hidden
+            del buffers, probes, pointers, inputs, prompt_lengths, history, saved, lengths, final_hidden
             torch.cuda.empty_cache()
         progress('complete', completed_variants=[row['variant'] for row in summary])
     except BaseException:

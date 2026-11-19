@@ -45,7 +45,7 @@ def assign_slots(graph, buffers, slots):
         for view in node['outputs']:
             tensor = buffers[view['base_ptr']]
             # Chunk activations flatten [slot, token, feature] to [S*P,F].
-            # Caches/readout still use [S,...]; total bytes per slot covers both.
+            # Caches and predicted tokens use [S,...]; bytes per slot covers both layouts.
             row_bytes = tensor.numel() * tensor.element_size() // slots
             slot = view['offset'] // row_bytes
             extent = tensor.element_size() * (1 + sum(
@@ -62,11 +62,9 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_
     """Check native layer edges and the optional slot-local readout terminal."""
     data, families = graph['all_data'], graph['resident_tasks']
     stages = ['embedded'] + [f'layer{layer}_{stage}' for layer in range(layers) for stage in STAGES]
-    if readout and chunk_rows > 1:
-        stages += ['last_hidden']
     if readout:
         stages += list(READOUT_STAGES)
-    extra = (len(READOUT_STAGES) + (chunk_rows > 1)) if readout else 0
+    extra = len(READOUT_STAGES) if readout else 0
     assert len(families) == 1 + layers * len(STAGES) + extra
     attention_data_per_slot = 1 if joined_attention else KV_HEADS
     assert len(data) == slots * (1 + layers * (len(STAGES) + attention_data_per_slot - 1) + extra)
@@ -87,7 +85,7 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_
             name = node['outputs'][0]['base_ptr']
             groups[name].append(d)
             assert graph['data_slot_ids'][d] == slot
-            if name in ('embedded', 'last_hidden') or name in READOUT_STAGES:
+            if name == 'embedded' or name in READOUT_STAGES:
                 layer, operator = None, name
             else:
                 tag, operator = name.split('_', 1)
@@ -110,13 +108,18 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_
             if operator in ('attention_residual', 'final'):
                 assert len(node['inputs']) == 2 and len(node['outputs']) == 1
                 assert all(view['dims'] == [chunk_rows, H] for view in node['inputs'] + node['outputs'])
-            if operator == 'last_hidden':
+            if operator in ('readout_norm', 'readout_logits'):
                 assert node['inputs'][0]['dims'] == [chunk_rows, H]
-                assert node['outputs'][0]['dims'] == [1, H]
+                assert node['outputs'][0]['dims'][0] == chunk_rows
+                assert node['inputs'][0]['offset'] == slot * chunk_rows * H * 2
             if operator == 'predicted_tokens':
                 assert len(node['inputs']) == len(node['outputs']) == 1
-                assert node['inputs'][0]['dims'][0] == 1
-                assert node['outputs'][0]['dims'] == [1, 1]
+                logits, token_id = node['inputs'][0], node['outputs'][0]
+                assert logits['base_ptr'] == 'readout_logits' and logits['dims'][0] == chunk_rows
+                assert logits['offset'] == slot * chunk_rows * logits['dims'][1] * 2
+                assert token_id['dims'] == [1, 1] and token_id['offset'] == slot * 8
+                if chunk_rows > 1:
+                    assert node['request_id'] == slot  # Argmax reads this slot's active row count.
             mapping.append(dict(data=d, task=tasks[d], resident=node['resident_task_id'],
                 slot=slot, layer=layer, operator=operator, name=label,
                 task_type=families[node['resident_task_id']]['task_type']))
@@ -268,29 +271,30 @@ def build_layer(pk, torch, x, weights, slots, layer_id, buffers, chunk_rows=1,
     return final
 
 
-def build_readout(pk, torch, x, weights, slots, buffers):
-    """Append three ordinary tasks per slot; this helper also accepts saved states.
-
-    The LM head is untied: it reads its own checkpoint allocation. The predicted
-    int64 is a diagnostic output in this patch, not the next embedding input.
-    """
+def build_readout(pk, torch, x, weights, slots, buffers, chunk_rows=1, *, dense_markers=False):
+    """Normalize and project token rows, then predict once per slot."""
     grid, block = (slots, 1, 1), (256, 1, 1)
     width, vocab = weights['norm'].numel(), weights['lm_head'].shape[0]
     assert tuple(weights['lm_head'].shape) == (vocab, width)
 
     def work(name, shape, dtype=torch.bfloat16):
-        tensor = torch.empty((slots, *shape), device='cuda', dtype=dtype)
+        tensor = torch.empty(shape, device='cuda', dtype=dtype)
         buffers[name] = tensor
         return pk.attach_input(tensor, name=name)
 
-    normalized = work('readout_norm', (width,))
-    logits = work('readout_logits', (vocab,))
-    prediction = work('predicted_tokens', (1,), torch.int64)
+    # Match the transformer's [slot * chunk_rows + token] layout. Only argmax
+    # selects the last active token: P-1 for a full prompt chunk, 0 for decode.
+    token_rows = slots * chunk_rows
+    normalized = work('readout_norm', (token_rows, width))
+    logits = work('readout_logits', (token_rows, vocab))
+    prediction = work('predicted_tokens', (slots, 1), torch.int64)
     pk.rmsnorm_layer(x, pk.attach_input(weights['norm'], name='final_norm_weight'),
                      normalized, grid_dim=grid, block_dim=block)
     pk.linear_layer(normalized, pk.attach_input(weights['lm_head'], name='lm_head_weight'),
-                    logits, grid_dim=grid, block_dim=block, one_row_per_task=True)
-    pk.argmax_row_layer(logits, prediction, grid_dim=grid, block_dim=block)
+                    logits, grid_dim=grid, block_dim=block, chunk_rows_per_task=chunk_rows,
+                    batch_kind='lm_head' if dense_markers else None)
+    pk.argmax_row_layer(logits, prediction, grid_dim=grid, block_dim=block,
+                        chunk_rows_per_task=chunk_rows)
     return prediction
 
 
@@ -309,16 +313,9 @@ def build_graph(pk, torch, weights, slots, layers, readout=False, chunk_rows=1,
         x = build_layer(pk, torch, x, weights['layers'][layer_id], slots, layer_id, buffers,
                         chunk_rows=chunk_rows, dense_markers=dense_markers,
                         joined_attention=joined_attention)
-    if readout and chunk_rows > 1:
-        # One prediction per pass: choose the final valid row, not every prompt
-        # token. The existing runtime ignores intermediate-chunk predictions.
-        buffers['last_hidden'] = torch.empty((slots, H), device='cuda', dtype=torch.bfloat16)
-        last = pk.attach_input(buffers['last_hidden'], name='last_hidden')
-        pk.gather_last_slot_row_layer(x, last, grid_dim=(slots, 1, 1), block_dim=(256, 1, 1),
-                                     chunk_rows_per_task=chunk_rows)
-        x = last
     if readout:
-        build_readout(pk, torch, x, weights['readout'], slots, buffers)
+        build_readout(pk, torch, x, weights['readout'], slots, buffers,
+                      chunk_rows=chunk_rows, dense_markers=dense_markers)
     return buffers
 
 

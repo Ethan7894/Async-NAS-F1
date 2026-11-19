@@ -219,6 +219,11 @@ def operator_timings(records, mapping):
     """Useful rows count active output rows; worker time stays per descriptor."""
     names = {row['data']: row['operator'] for row in mapping}
     kinds = {kind: operator for kind, _, operator, _ in OPERATIONS}
+    # Older graphs gathered one row before final norm. In the chunk-wide
+    # graph final norm and the LM head process all active token rows.
+    single_row_ops = {'predicted_tokens'}
+    if 'last_hidden' in names.values():
+        single_row_ops.update(('last_hidden', 'readout_norm', 'readout_logits'))
     grouped = {}
     for record in records:
         operator = kinds[int(record[6]) % 4] if record[5] else names[int(record[6])]
@@ -227,7 +232,7 @@ def operator_timings(records, mapping):
     for name, values in grouped.items():
         a = np.asarray(values)
         duration = (a[:, 1]-a[:, 0]).astype(float)/1e6
-        single_output = name in ('last_hidden', 'readout_norm', 'readout_logits', 'predicted_tokens')
+        single_output = name in single_row_ops
         useful = np.ones(len(a), dtype=np.int64) if single_output else a[:, 8]
         prefill = (a[:, 9] > 0).astype(np.int64) if single_output else a[:, 9]
         prefill_only = (a[:, 9] > 0) & (a[:, 8] == a[:, 9])

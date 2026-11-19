@@ -987,13 +987,12 @@ int TaskRegister::register_linear_task(threadblock::Graph const &bgraph,
 
 int TaskRegister::register_argmax_row_task(
     threadblock::Graph const &bgraph, std::vector<int> const &params) {
-  // This variant is intentionally independent of qo_indptr and batch metadata.
-  // Check the real tensor views in Release builds, including direct C++ callers.
   if (!params.empty() || bgraph.operators.size() != 2 ||
       bgraph.grid_dim.x == 0 || bgraph.grid_dim.y != 1 || bgraph.grid_dim.z != 1 ||
       bgraph.block_dim.x != 256 || bgraph.block_dim.y != 1 || bgraph.block_dim.z != 1)
     throw std::runtime_error("Row argmax requires a row grid, two views, and 256 threads");
 
+  int chunk_rows = 0;
   int vocab_size = 0;
   for (int i = 0; i < 2; i++) {
     auto *op = bgraph.operators[i];
@@ -1005,22 +1004,33 @@ int TaskRegister::register_argmax_row_task(
     if (tensor.num_dims != 2 || tensor.data_type != expected_type ||
         tensor.owner_op == nullptr || tensor.is_virtual() ||
         tensor.owner_op->op_type != type::KN_INPUT_OP ||
-        tensor.dim[0] <= 0 || tensor.dim[0] != static_cast<int>(bgraph.grid_dim.x) || tensor.dim[1] <= 0 ||
+        tensor.dim[0] <= 0 || tensor.dim[1] <= 0 ||
         tensor.stride[0] != tensor.dim[1] || tensor.stride[1] != 1 ||
         view->input_map.x != 0 || view->input_map.y != -1 || view->input_map.z != -1 ||
         view->forloop_dim != -1 || view->output_tensors.size() != 1)
       throw std::runtime_error("Row argmax requires contiguous BF16/int64 views partitioned only by row");
     auto const &local = view->output_tensors[0];
-    if (local.num_dims != 2 || local.dim[0] != 1 || local.dim[1] != tensor.dim[1] ||
-        (i == 1 && local.dim[1] != 1))
-      throw std::runtime_error("Row argmax expects local logits[1,V] and token_id[1,1]");
-    if (i == 0) vocab_size = local.dim[1];
+    if (local.num_dims != 2 || local.dim[0] < 1 || local.dim[0] > 4 ||
+        size_t(tensor.dim[0]) != size_t(bgraph.grid_dim.x) * local.dim[0] ||
+        local.dim[1] != tensor.dim[1] ||
+        (i == 1 && (local.dim[0] != 1 || local.dim[1] != 1)))
+      throw std::runtime_error("Row argmax expects per-slot logits[P,V] and token_id[1,1], P in 1..4");
+    if (i == 0) {
+      chunk_rows = local.dim[0];
+      vocab_size = local.dim[1];
+    }
   }
 
   mirage::transpiler::CodeKeeper code;
   code.inc_indent();
-  code.e("kernel::argmax_row_impl<bfloat16, $>(", vocab_size);
-  code.e("    task_desc->input_ptrs[0], task_desc->output_ptrs[0]);");
+  code.e("auto const *logits = static_cast<bfloat16 const *>(task_desc->input_ptrs[0]);");
+  if (chunk_rows > 1) {
+    // The descriptor already points at this slot's first row. Only the last
+    // active token predicts the next ID; older or unused rows are never read.
+    code.e("int const rows = request_slot_active_rows(runtime_config, task_desc, $);", chunk_rows);
+    code.e("logits += size_t(rows - 1) * $;", vocab_size);
+  }
+  code.e("kernel::argmax_row_impl<bfloat16, $>(logits, task_desc->output_ptrs[0]);", vocab_size);
   return register_task_variant(TASK_ARGMAX_ROW, code.to_string());
 }
 

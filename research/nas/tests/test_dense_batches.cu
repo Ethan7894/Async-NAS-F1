@@ -111,5 +111,9 @@ extern "C" int dense_launch(void const *input,
     return launch_dense<4096, 2048>(input, weights, routing, mask, output,
                                    state_rows, row_counts, output_rows, descriptors);
   }
+  if (input_width == 2048 && output_width == 151936) {
+    return launch_dense<2048, 151936>(input, weights, routing, mask, output,
+                                     state_rows, row_counts, output_rows, descriptors);
+  }
   return cudaErrorInvalidValue;
 }
