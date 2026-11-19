@@ -476,7 +476,7 @@ static void init_experimental_moe(
       CUDA_CHECK(cudaMemcpy(experimental_moe_host_maps[op_id], &map, sizeof(map), cudaMemcpyHostToDevice));
       op.weight_map = experimental_moe_host_maps[op_id];
     }
-    fprintf(stderr, "BATCH_OPERATOR op_id=%u kind=%u kind_name=%s layer=%d resident_task_id=%u enabled=%u K=%u N=%u E=%u threshold=%u timeout_ns=%llu members_per_token=%u chunk_rows=%u\n",
+    fprintf(stderr, "BATCH_OPERATOR op_id=%u kind=%u kind_name=%s layer=%d resident_task_id=%u enabled=%u K=%u N=%u E=%u threshold=%u timeout_ns=%llu branches=%u chunk_rows=%u\n",
             op_id, op.kind, experimental_batch_kind_name(op.kind), int(op.layer_id), op.resident_task_id,
             op.enabled, op.input_width, op.output_width, op.num_experts, op.threshold,
             op.timeout_ns, op.num_branches, EXPERIMENTAL_MOE_CHUNK_ROWS);

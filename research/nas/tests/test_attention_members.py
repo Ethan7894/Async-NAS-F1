@@ -1,9 +1,8 @@
-"""GPU regression for selected attention members and whole-chunk equivalence.
+"""Compare one worker CTA per attention descriptor against native chunk attention.
 
-Tests mixed prefill/decode slots, GQA4/GQA8, norm/RoPE, reversed query order,
-poisoned current-cache entries, and disjoint partial launches. Native attention
-is the numerical oracle; the unchanged non-normalized path is also checked
-against a PyTorch causal reference. Compilation alone is not a GPU result.
+Exercise mixed prefill/decode, GQA4/GQA8, Q/K normalization, RoPE, and private
+output and cache writes after each descriptor. Plain attention also has an
+independent PyTorch causal reference.
 """
 import argparse
 import ctypes
@@ -43,8 +42,7 @@ def run_case(torch, library, ratio, normalize, rope):
     rows = torch.tensor([4, 1, 4], dtype=torch.int32, device='cuda')
     qkv = random((SLOTS, CAPACITY, HEADS, ratio + 2, DIM))
     initial_k, initial_v = random((SLOTS, 64, HEADS, DIM)), random((SLOTS, 64, HEADS, DIM))
-    # Current-chunk cache data is deliberately unusable. A late query must load
-    # earlier current-chunk keys from QKV, without waiting for another member.
+    # Only the prefix is valid in the cache. Current-chunk K/V come from QKV.
     for slot, position in enumerate(positions.tolist()):
         initial_k[slot, position:] = float('nan')
         initial_v[slot, position:] = float('nan')
@@ -52,44 +50,55 @@ def run_case(torch, library, ratio, normalize, rope):
     angles = torch.arange(64, device='cuda')[:, None] * torch.linspace(0.01, 0.2, DIM // 2, device='cuda')[None, :]
     angles = torch.cat((angles, angles), -1)
     cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
-    members = [(slot, token, head) for slot in range(SLOTS)
-               for token in range(int(rows[slot])) for head in range(HEADS)]
-    # Begin with the final token of the slot whose cache is entirely poisoned.
-    # Later launches fill the other current tokens only after this has passed.
-    members = sorted(members, key=lambda item: (-item[1], item[2], item[0]))
+    # One CTA alternates between prefill and decode for eight consecutive
+    # calls. Slot 2 has its heads split across the first and last descriptor.
+    descriptors = [
+        [(2, 3)],
+        [(slot, head) for head in reversed(range(HEADS)) for slot in (0, 1)],
+        [(2, head) for head in (2, 1, 0)],
+    ]
     native_k, native_v = initial_k.clone(), initial_v.clone()
     selected_k, selected_v = initial_k.clone(), initial_v.clone()
     shape = (SLOTS, CAPACITY, HEADS, ratio, DIM)
     native_out = torch.full(shape, SENTINEL, dtype=torch.bfloat16, device='cuda')
     selected_out = native_out.clone()
 
-    def launch(selected, subset, k, v, out):
-        table = torch.tensor(subset or [(0, 0, 0)], device='cuda', dtype=torch.int32)
+    def launch(binned, subset, k, v, out):
+        table = torch.tensor(subset, device='cuda', dtype=torch.int32).reshape(-1, 2)
         tensors = [qkv, k, v, out, qnorm, knorm, cos, sin, positions, rows, table]
         torch.cuda.synchronize()
         result = library.attention_launch(*[x.data_ptr() for x in tensors],
-                                         len(subset), ratio, int(selected), int(normalize), int(rope))
+                                         len(subset), ratio, int(binned), int(normalize), int(rope))
         assert result == 0, library.attention_error(result).decode()
 
-    launch(False, members, native_k, native_v, native_out)
-    completed = []
-    # Deliberately split across slot/head boundaries; later query work is first.
-    for begin, end in ((0, 1), (1, 16), (16, len(members))):
-        subset = members[begin:end]
+    launch(False, [], native_k, native_v, native_out)
+    lengths = rows.tolist()
+    starts = positions.tolist()
+    for slot, count in enumerate(lengths):
+        assert torch.isfinite(native_out[slot, :count]).all()
+        assert (native_out[slot, :count] != SENTINEL).all()
+        assert (native_out[slot, count:] == 0).all()
+        for cache in (native_k, native_v):
+            assert torch.isfinite(cache[slot, starts[slot]:starts[slot] + count]).all()
+
+    owned_output = torch.zeros(shape[:3], dtype=torch.bool, device='cuda')
+    owned_cache = torch.zeros((SLOTS, 64, HEADS), dtype=torch.bool, device='cuda')
+    for subset in descriptors:
         launch(True, subset, selected_k, selected_v, selected_out)
-        completed += subset
-        owned_output = torch.zeros(shape[:3], dtype=torch.bool, device='cuda')
-        owned_cache = torch.zeros((SLOTS, 64, HEADS), dtype=torch.bool, device='cuda')
-        for slot, token, head in completed:
-            owned_output[slot, token, head] = True
-            owned_cache[slot, int(positions[slot]) + token, head] = True
-        torch.testing.assert_close(selected_out[owned_output], native_out[owned_output], rtol=0, atol=0)
+        for slot, head in subset:
+            # Selecting a head owns every active query and its output padding.
+            owned_output[slot, :, head] = True
+            start = starts[slot]
+            owned_cache[slot, start:start + lengths[slot], head] = True
+        assert torch.equal(selected_out[owned_output].view(torch.int16),
+                           native_out[owned_output].view(torch.int16))
         assert (selected_out[~owned_output] == SENTINEL).all()
-        # No duplicate/unselected write is allowed, including another token in
-        # the same slot/head. Prefix and future cache positions stay unchanged.
+        # Check every cache bit, including prefix, unselected heads and NaNs
+        # beyond the active positions. The full model exercises the runtime join.
         for actual, initial, native in ((selected_k, initial_k, native_k), (selected_v, initial_v, native_v)):
-            expected = torch.where(owned_cache[..., None], native, initial)
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+            expected = torch.where(owned_cache[..., None], native.view(torch.int16), initial.view(torch.int16))
+            assert torch.equal(actual.view(torch.int16), expected)
+    assert owned_output.all()
 
     reference_error = None
     if not normalize and not rope:
@@ -106,7 +115,9 @@ def run_case(torch, library, ratio, normalize, rope):
             errors.append((selected_out[slot, :count].float() - reference).abs().max().item())
         reference_error = max(errors)
     return dict(ratio=ratio, qk_norm=normalize, rope=rope,
-                members=len(members), native_exact=True, private_writes=True,
+                members=sum(map(len, descriptors)), descriptor_sizes=list(map(len, descriptors)),
+                token_head_pairs=[sum(lengths[slot] for slot, _ in d) for d in descriptors],
+                native_exact=True, private_writes=True,
                 torch_max_abs_error=reference_error)
 
 

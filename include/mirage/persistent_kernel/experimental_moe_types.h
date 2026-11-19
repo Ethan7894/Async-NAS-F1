@@ -176,11 +176,6 @@ static_assert(EXPERIMENTAL_DENSE_QKV_K > 0 && EXPERIMENTAL_DENSE_QKV_N > 0 &&
                   EXPERIMENTAL_DENSE_WO_N % 64 == 0,
               "Compact dense projections require positive 64-aligned K/N");
 constexpr uint32_t EXPERIMENTAL_MOE_ITEM_TAG = 0x80000000u;
-// Ordinary batch items name one descriptor. Attention items additionally name
-// one of its sixteen members: independent CTAs share the immutable descriptor.
-constexpr uint32_t EXPERIMENTAL_MOE_MEMBER_ITEM_TAG = 0x40000000u;
-constexpr uint32_t EXPERIMENTAL_MOE_MEMBER_SHIFT = 26;
-constexpr uint32_t EXPERIMENTAL_MOE_BATCH_INDEX_MASK = 0x03ffffffu;
 
 #ifdef __CUDACC__
 #define NAS_BATCH_INLINE __host__ __device__ __forceinline__
@@ -194,6 +189,12 @@ NAS_BATCH_INLINE bool experimental_moe_is_projection(uint32_t kind) {
   return experimental_moe_is_expert_projection(kind) ||
          kind == EXPERIMENTAL_BATCH_QKV || kind == EXPERIMENTAL_BATCH_WO ||
          kind == EXPERIMENTAL_BATCH_ROUTER;
+}
+// A KV head owns the slot's entire active chunk. Other families enqueue
+// token positions individually. The attention kernel still sees active_rows.
+NAS_BATCH_INLINE uint32_t experimental_moe_member_rows(uint32_t kind,
+                                                       uint32_t active_rows) {
+  return kind == EXPERIMENTAL_BATCH_ATTENTION ? 1u : active_rows;
 }
 #undef NAS_BATCH_INLINE
 
@@ -245,15 +246,13 @@ struct alignas(16) ExperimentalMoeBatch {
   // storage. A late completion may never refer to a new occupant of that storage.
   uint32_t sequence, live, op_id, expert, count; // expert is the first mask entry.
   uint32_t expert_count; // At most two for early or deadline coalescing.
-  // The controller alone decrements this count. Ordinary bins publish one
-  // completion; attention publishes one per selected token/head worker item.
-  uint32_t remaining_items, completed_member_mask;
+  // One worker consumes this entire list and publishes a single completion.
   ExperimentalMoeMember members[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   // Compact physical rows gather/scatter independently. Let t=slot*P+token:
   // W13 reads t and writes t*R+branch; W2 reads/writes t*R+branch.
   // Row operations and dense projections read/write t. SiLU and the weighted
-  // sum address all R branch vectors inside their adapter. Attention maps also
-  // name t, while its copied TaskDesc selects the head's private output region.
+  // sum address all R branch vectors inside their adapter. For attention,
+  // token is zero and the copied TaskDesc selects a head of the whole chunk.
   // This mixes prefill/decode members without moving activation buffers.
   alignas(16) uint32_t input_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) uint32_t output_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
@@ -269,12 +268,12 @@ struct alignas(16) ExperimentalMoeBatch {
 // Temporary bin statistics owned by the ONE controller. Separate arrays keep
 // the 16-bit counts compact (a count/timestamp struct would have padding).
 // A MoE token routes to distinct experts, so each expert bin has at most S*P
-// members. Attention puts every head in expert-zero, allowing S*P*Hkv members.
-// Check that larger bound before retaining compact uint16_t FIFO counts.
+// members. Attention puts S*Hkv whole-chunk heads in one bin.
 constexpr uint32_t EXPERIMENTAL_MOE_SELECTION_BINS =
     EXPERIMENTAL_BATCH_OPERATORS * EXPERIMENTAL_MOE_EXPERTS;
-static_assert(uint64_t(EXPERIMENTAL_MOE_STATE_SLOTS) *
-                  EXPERIMENTAL_MOE_CHUNK_ROWS * (NAS_BATCH_ALL_OPS ? NAS_ATTENTION_KV_HEADS : 1u) <= UINT16_MAX,
+static_assert(uint64_t(EXPERIMENTAL_MOE_STATE_SLOTS) * EXPERIMENTAL_MOE_CHUNK_ROWS <= UINT16_MAX &&
+                  (!NAS_BATCH_ALL_OPS ||
+                   uint64_t(EXPERIMENTAL_MOE_STATE_SLOTS) * NAS_ATTENTION_KV_HEADS <= UINT16_MAX),
               "A selector bin must fit in its uint16_t count");
 struct ExperimentalMoeSelectionScratch {
   uint16_t count[EXPERIMENTAL_MOE_SELECTION_BINS];
@@ -338,10 +337,9 @@ struct ExperimentalMoeState {
   uint32_t early_coalesce; // Host opt-ins; preserved across invocation resets.
   uint32_t deadline_coalesce;
   // Sequential layers permit one unfinished batched logical operation per slot.
-  // The single scheduler owns both arrays. remaining_branches counts the live
-  // n*members_per_token unfinished members (n=P for prefill, n=1 for decode):
-  // one per row, R for expert projections, or Hkv for attention. Only zero
-  // completes the logical DataId.
+  // The single scheduler counts unfinished members of this slot's DataId.
+  // A chunk of n tokens contributes n row members, n*R expert members, or
+  // Hkv whole-chunk attention members. Reaching zero releases the successors.
   uint32_t remaining_branches[EXPERIMENTAL_MOE_STATE_SLOTS];
   // active_data[slot] is an OPTIONAL correctness guard, not needed for valid
   // scheduling or the join. Activation checks remaining==0 and active==INVALID

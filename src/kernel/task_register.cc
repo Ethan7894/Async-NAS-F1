@@ -1762,11 +1762,8 @@ int TaskRegister::register_attention_slot_hopper_task(
 
   mirage::transpiler::CodeKeeper code;
   code.inc_indent();
-  // The descriptor already includes the slot offset (and, in the original
-  // graph, the head offset). Joined graphs retain one logical DataId per slot.
-  // Their physical attention items select one query/head, using this otherwise
-  // unused kv_idx field: bit 15 marks a member, bits 8..14 token, bits 0..7 head.
-  // The worker makes a private TaskDesc copy before setting that field.
+  // The slot determines its active query rows. Both the ordinary graph and
+  // binned attention run the whole chunk for each KV head they own.
   code.e("int const attention_rows = request_slot_active_rows(runtime_config, task_desc, $);", query_rows);
   code.e("int const attention_query_indptr[2] = {0, attention_rows};");
   code.e("int const attention_kv_indptr[2] = {0, 1};");
@@ -1809,14 +1806,15 @@ int TaskRegister::register_attention_slot_hopper_task(
   }
   code.e("int attention_last_page_len[1] = {attention_length};");
   if (joined_heads) {
-    code.e("unsigned const attention_member = task_desc->task_metadata.kv_idx;");
-    code.e("bool const attention_selected = (attention_member & 0x8000u) != 0u;");
-    code.e("int const attention_token = (attention_member >> 8) & 0x7fu;");
-    code.e("int const attention_head_begin = attention_selected ? (attention_member & 0xffu) : 0;");
-    code.e("int const attention_head_end = attention_selected ? attention_head_begin + 1 : $;", kv_heads);
-    code.e("require_request_slot_invariant(attention_head_begin >= 0 && attention_head_end <= $ &&", kv_heads);
-    code.e("    (!attention_selected || attention_token < attention_rows));");
-    code.e("for (int attention_head = attention_head_begin; attention_head < attention_head_end; ++attention_head) {");
+    // A worker sets bit 15 on its private TaskDesc to run one descriptor
+    // member. The ordinary joined task owns every KV head of this slot.
+    code.e("unsigned const head_selector = task_desc->task_metadata.kv_idx;");
+    code.e("bool const single_head = (head_selector & 0x8000u) != 0u;");
+    code.e("int const first_head = single_head ? (head_selector & 0x7fffu) : 0;");
+    code.e("int const head_count = single_head ? 1 : $;", kv_heads);
+    code.e("require_request_slot_invariant(first_head < $);", kv_heads);
+    code.e("for (int i = 0; i < head_count; ++i) {");
+    code.e("int const attention_head = first_head + i;");
   } else {
     // The original descriptor already addresses this one head.
     code.e("int const attention_head = 0;");
@@ -1829,52 +1827,34 @@ int TaskRegister::register_attention_slot_hopper_task(
   code.e("  attention_last_page_len[0] = prepare_request_attention(runtime_config, task_desc, attention_head * $);", head_dim);
   code.e("}");
 
-  // Both execution forms call the existing native kernel. The selected form
-  // narrows Q/output/cache-write ownership, while retaining the original chunk
-  // as the source of current K/V. It does not wait for other member cache writes.
   int const max_tokens = 64 / ratio;
   int const rope_input = 3 + 2 * qk_norm;
   int eps_bits;
   memcpy(&eps_bits, &qk_eps, sizeof(eps_bits));
-  auto emit_attention_call = [&](bool selected) {
-    code.e("kernel::multitoken_paged_attention_hopper_impl<bfloat16, $, 1, $, "
-           "$, $, $, $, -1, $, $, $, false, 1, $, $, $>(",
-           ratio, kv_heads, kv_heads * head_dim, views[0]->dtensor.stride[0],
-           views[num_inputs]->dtensor.stride[0], head_dim, page_size, page_size,
-           max_tokens, head_dim, page_size, selected);
-    code.e("    attention_k, attention_v,");
-    code.e("    attention_query_indptr, attention_kv_indptr,");
-    code.e("    attention_page_indices, attention_last_page_len,");
-    code.e("    0, $, $,", qk_norm, rope);
-    if (qk_norm) code.e("    task_desc->input_ptrs[3], task_desc->input_ptrs[4],");
-    else code.e("    nullptr, nullptr,");
-    if (rope) code.e("    task_desc->input_ptrs[$], task_desc->input_ptrs[$],", rope_input, rope_input + 1);
-    else code.e("    nullptr, nullptr,");
-    // Preserve epsilon bits; decimal formatting can round tiny values to zero.
-    code.e("    __int_as_float($), __int_as_float($), attention_qkv,", eps_bits, eps_bits);
-    code.e("    attention_output, nullptr, 0, $);", selected ? "attention_token" : "0");
-  };
-  if (joined_heads) {
-    code.e("if (attention_selected) {");
-    emit_attention_call(true);
-    code.e("} else {");
-    emit_attention_call(false);
-    code.e("}");
-  } else {
-    emit_attention_call(false);
-  }
-  // A CTA must finish this head before reusing native shared scratch. Selected
-  // member items execute exactly one iteration of the head loop above.
-  if (joined_heads) code.e("__syncthreads();");
-  // Ordinary projections retain capacity P, so padded output rows are defined.
-  // In member mode token zero alone clears this head's inactive rows.
-  if (joined_heads) code.e("if (!attention_selected || attention_token == 0) {");
+  code.e("kernel::multitoken_paged_attention_hopper_impl<bfloat16, $, 1, $, "
+         "$, $, $, $, -1, $, $, $, false, 1, $, $>(",
+         ratio, kv_heads, kv_heads * head_dim, views[0]->dtensor.stride[0],
+         views[num_inputs]->dtensor.stride[0], head_dim, page_size, page_size,
+         max_tokens, head_dim, page_size);
+  code.e("    attention_k, attention_v,");
+  code.e("    attention_query_indptr, attention_kv_indptr,");
+  code.e("    attention_page_indices, attention_last_page_len,");
+  code.e("    0, $, $,", qk_norm, rope);
+  if (qk_norm) code.e("    task_desc->input_ptrs[3], task_desc->input_ptrs[4],");
+  else code.e("    nullptr, nullptr,");
+  if (rope) code.e("    task_desc->input_ptrs[$], task_desc->input_ptrs[$],", rope_input, rope_input + 1);
+  else code.e("    nullptr, nullptr,");
+  // Preserve epsilon bits; decimal formatting can round tiny values to zero.
+  code.e("    __int_as_float($), __int_as_float($), attention_qkv,", eps_bits, eps_bits);
+  code.e("    attention_output);");
+  // Each head owns its slice of the padding consumed by ordinary projections.
   code.e("for (int token = attention_rows; token < $; ++token) {", query_rows);
   code.e("  for (int i = threadIdx.x; i < $; i += blockDim.x)", ratio * head_dim);
   code.e("    attention_output[token * $ + i] = bfloat16(0.0f);", views[num_inputs]->dtensor.stride[0]);
   code.e("}");
   if (joined_heads) {
-    code.e("}"); // selected token zero padding guard
+    // All warps must finish before the next head reuses the CTA's scratch.
+    code.e("__syncthreads();");
     code.e("}"); // head loop
   }
   return register_task_variant(TASK_ATTENTION_SLOT_HOPPER, code.to_string());

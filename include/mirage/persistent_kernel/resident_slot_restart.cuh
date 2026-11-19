@@ -1385,15 +1385,16 @@ static SlotRestartPlan make_slot_restart_plan(
     }
 #if NAS_BATCH_ALL_OPS
     if (config.experimental_moe != nullptr) {
-      // A bin can split into one worker item per member. Bound that worst case
-      // even for disabled families, and charge attention's KV heads separately.
-      // Native prefill limits already count consumed tokens; legacy limits
-      // count passes and must also include the chunk's capacity rows.
-      uint32_t branches = type == TASK_ATTENTION_SLOT_HOPPER
-          ? NAS_ATTENTION_KV_HEADS
-          : (type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2
-                 ? EXPERIMENTAL_MOE_TOP_K : 1u);
-      physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) * branches;
+      // A descriptor may contain a single member. Attention has Hkv members
+      // per pass even for a full chunk. Charging Hkv per consumed token in
+      // native prefill is conservative and also covers single-token decode.
+      if (type == TASK_ATTENTION_SLOT_HOPPER) {
+        physical_work = NAS_ATTENTION_KV_HEADS;
+      } else {
+        bool expert = type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2;
+        physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
+            (expert ? EXPERIMENTAL_MOE_TOP_K : 1u);
+      }
     }
 #endif
 #endif

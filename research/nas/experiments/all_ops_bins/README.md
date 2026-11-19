@@ -34,7 +34,8 @@ Additional modes are `norm`, `topk`, and `norm_topk`. Defaults are 16 state slot
 is 512 and intermediate width 128. Attention uses four KV heads, four query heads
 per KV head, D=128, and the existing private 64-position cache. Thus QKV is
 512→3072 and W_O is 2048→512. The rectangular projections exercise separate
-input/output addressing.
+input/output addressing. Use `--kv-heads 3` in both compared runs to exercise
+slot heads that can straddle the shared 16-member descriptor capacity.
 
 Prompts contain full chunks of 4, 8, or 12 tokens. NAS owns subsequent decode
 passes and replacement admission within one persistent invocation. A dominant
@@ -47,21 +48,25 @@ trial exercises invocation reset and storage reuse. The model is synthetic, not
 a language-model checkpoint, and these diagnostic timings are not a performance
 claim.
 
-The trace writes raw CSV plus `trace_trial0/trace.perfetto.json`. The new member
-format preserves operation IDs above 255; family names come from `families.json`.
-Worker lanes contain physical execution, member lanes show pending/selected/
-containing-task/retirement, and logical lanes end only when every member completes.
-For a multirow CTA, member events 87→82 bracket the containing kernel call; they
-are not individual row instruction timestamps. In particular, native RMSNorm
-still loops over its selected rows sequentially, so these envelopes must not be
-read as evidence that the rows execute concurrently.
+The trace writes raw CSV plus `trace_trial0/trace.perfetto.json`. Each descriptor
+appears once on a worker lane. The exporter checks one enqueue, one CTA start
+and finish, one completion-publication marker, and one retirement for its
+sequence. Events 76 and 92 immediately precede the respective queue releases.
 
-Attention currently selects token/head members into the common FIFO descriptor,
-then queues **one native CTA per member**. It does not fuse unrelated cache pages
-into one attention CTA. Each descriptor remains live until all its worker items
-retire. This preserves native attention arithmetic while validating the new
-ownership and join mechanism. Binned attention requires native prefill; the old
-imported-prefix copy path retains its original per-head ordinary registration.
+An attention member owns one slot’s active chunk and one KV head. Its worker
+walks the descriptor in order and all CTA threads run the native whole-chunk
+attention call for each member. Member events 87 and 82 bracket each head
+call. For the other operations, these events bracket the containing kernel
+call shared by the selected rows. When the worker publishes its one completion,
+the controller credits every member and releases W_O once its slot’s final
+head has finished. The imported-prefix path uses ordinary per-head attention.
+
+The report counts both selected members and token/KV-head pairs. For example,
+four heads from a four-token chunk and four heads from a decoding slot give
+eight members, twenty token/head pairs, and one worker item if selected together.
+Event 80 stores the active row count at admission in the high 32 bits of
+`extra`. This harness uses full multirow prefill chunks and single-row decode
+passes, so those counts also identify descriptors mixing the two phases.
 
 ## Online root admission and reuse
 
@@ -96,8 +101,9 @@ projection settings remain separate (2 rows and 100 µs in this small harness).
 Host initialization prints every family as binned or ordinary and validates its
 native task type, tensor views, shared allocations, and per-slot DataId count.
 Only projections allocate TMA weight descriptors. The graph and queue-capacity
-proof are saved alongside the result; attention is conservatively charged one
-worker/completion item per token/head.
+proof are saved alongside the result. The conservative queue bound charges up
+to one worker item per KV head per consumed token, covering a single-token
+pass even when every head falls in a separate descriptor.
 
 CPU-only manifest and trace checks:
 

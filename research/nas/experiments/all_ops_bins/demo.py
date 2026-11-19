@@ -183,11 +183,13 @@ def reference(torch, packed, prompts):
 
 
 def main():
-    global LAYERS
+    global LAYERS, KV_HEADS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=('baseline', 'norm', 'topk', 'norm_topk', 'all'), default='all')
     parser.add_argument('--layers', type=int, choices=range(1, 49), default=2,
                         help='Small seeded layers; 48 exercises operation IDs above 255')
+    parser.add_argument('--kv-heads', type=int, choices=(3, 4), default=4,
+                        help='Three-head slots can straddle the shared 16-member descriptor capacity')
     parser.add_argument('--slots', type=int, default=16)
     parser.add_argument('--requests', type=int, default=32)
     parser.add_argument('--workers', type=int, choices=range(1, 17), default=4)
@@ -202,6 +204,7 @@ def main():
                         help='Report mode preserves evidence but still reports a failed PyTorch tolerance as failed')
     args = parser.parse_args()
     LAYERS = args.layers
+    KV_HEADS = args.kv_heads
     if args.slots < 16 or args.slots % 16 or args.requests < args.slots:
         parser.error('Use a multiple of 16 slots and at least one request per slot')
     out = args.output.resolve()
@@ -262,6 +265,8 @@ def main():
         generated = torch.empty((contexts, 1), dtype=torch.int64, device='cuda')
         saved = torch.empty((contexts, H), dtype=torch.bfloat16, device='cuda')
         trace = torch.zeros((args.trace_capacity + 1, 12), dtype=torch.int64, device='cuda') if args.trace else None
+        # A decode pass could dispatch each KV head separately. Charging the
+        # same worst case for every consumed prefill token bounds mixed batches.
         per_token = sum((R if row['operator'] in ('gate_up', 'down') else
                          KV_HEADS if row['operator'] == 'attention' else 1)
                         for row in mapping if row['slot'] == 0)
@@ -269,7 +274,7 @@ def main():
         queue_size = graph_code.next_power_of_two(bound + 2)
         save(out / 'queue_capacity_proof.json', dict(consumed_token_bound=contexts,
             worker_items_per_token_bound=per_token, total_work_bound=bound, queue_size=queue_size,
-            attention='one worker and completion item per selected token/head member'))
+            attention='one item and one completion per descriptor, bounded above by one per KV head per consumed token'))
         with compilation(args, out, trace, queue_size):
             pk.compile(context_io=(inputs, saved, buffers['slot_ids'], buffers['last_hidden']),
                 context_chunk_size=P, context_prefill=(prompt_lengths, lengths),

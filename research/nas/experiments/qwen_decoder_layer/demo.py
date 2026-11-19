@@ -157,7 +157,8 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_
             assert views and all(view == views[0] for view in views), 'Readout weights must be shared'
     return mapping, dict(layers=layers, readout=readout, resident_families=len(families), compute_data_ids=len(data),
         edges=len(edges), independent_slots=True, attention_tasks=layers * slots * attention_data_per_slot,
-        joined_attention=joined_attention, attention_members_per_slot=chunk_rows * KV_HEADS,
+        joined_attention=joined_attention, attention_members_per_slot=KV_HEADS if joined_attention else None,
+        attention_token_head_pairs_per_full_chunk=chunk_rows * KV_HEADS,
         roots=roots, terminals=terminals, residual_adds=2 * layers * slots,
         logical_moe_nodes=2 * layers * slots, branches_per_logical_moe=TOP_K,
         prefill_members_per_logical_moe=chunk_rows * TOP_K, chunk_rows=chunk_rows,

@@ -12,9 +12,10 @@
 using namespace mirage::runtime;
 
 static_assert(NAS_BATCH_ALL_OPS && NAS_SELECTOR_FIFO && NAS_FIFO_HOT_RECORDS);
-static_assert(EXPERIMENTAL_MOE_TOP_K == 1 && NAS_ATTENTION_KV_HEADS == 4);
+static_assert(EXPERIMENTAL_MOE_TOP_K == 1);
+static_assert(NAS_ATTENTION_KV_HEADS == 3 || NAS_ATTENTION_KV_HEADS == 4);
 static_assert(EXPERIMENTAL_MOE_CHUNK_ROWS == 4);
-static_assert(EXPERIMENTAL_MOE_MEMBER_BRANCHES == 4);
+static_assert(EXPERIMENTAL_MOE_MEMBER_BRANCHES == NAS_ATTENTION_KV_HEADS);
 static_assert(EXPERIMENTAL_BATCH_OPERATORS > 304);
 
 namespace {
@@ -27,9 +28,6 @@ struct Fixture {
   ExperimentalMoePendingSlot pending[S] = {};
   ExperimentalBatchOperator operators[EXPERIMENTAL_BATCH_OPERATORS] = {};
   ExperimentalMoeFifo fifo = {};
-  // This counter deliberately does not change at FIFO dispatch. Only physical
-  // completion may decrement the runtime's whole-logical-operation join.
-  uint32_t logical_remaining[S] = {};
 };
 
 uint32_t member_id(uint32_t slot, uint32_t token, uint32_t branch) {
@@ -59,7 +57,7 @@ int main() {
     op.timeout_ns = timeout;
   };
   configure(300, EXPERIMENTAL_BATCH_NORM, 1, 8, 1000);
-  configure(301, EXPERIMENTAL_BATCH_ATTENTION, 4, 16, 1000);
+  configure(301, EXPERIMENTAL_BATCH_ATTENTION, NAS_ATTENTION_KV_HEADS, 16, 1000);
   configure(302, EXPERIMENTAL_BATCH_SILU, 1, 4, 1000);
   configure(303, EXPERIMENTAL_BATCH_TOPK, 1, 8, 1000);
   configure(304, EXPERIMENTAL_BATCH_W13, 1, 4, 1000);
@@ -97,14 +95,14 @@ int main() {
   auto append = [&](uint32_t slot, uint32_t op_id, uint32_t active_rows,
                     uint32_t expert, uint64_t ready_ns, uint32_t epoch) {
     auto &header = f.pending[slot];
-    assert(header.pending_mask == 0u && f.logical_remaining[slot] == 0u);
+    assert(header.pending_mask == 0u);
     auto const &op = f.operators[op_id];
     header.op_id = op_id;
     header.data_id = op_id * S + slot;
     header.epoch = epoch;
     header.ready_ns = ready_ns;
-    f.logical_remaining[slot] = active_rows * op.num_branches;
-    for (uint32_t token = 0; token < active_rows; ++token) {
+    uint32_t member_rows = experimental_moe_member_rows(op.kind, active_rows);
+    for (uint32_t token = 0; token < member_rows; ++token) {
       for (uint32_t branch = 0; branch < op.num_branches; ++branch) {
         uint32_t member = member_id(slot, token, branch);
         header.experts[token][branch] = expert;
@@ -147,8 +145,6 @@ int main() {
   auto commit = [&](ExperimentalMoeSelection const &selected) {
     uint32_t key = uint32_t(selected.op_id) * E + selected.expert;
     auto captured = members(selected);
-    uint32_t before[S];
-    std::copy(std::begin(f.logical_remaining), std::end(f.logical_remaining), before);
     assert(experimental_moe_fifo_commit(f.fifo, f.pending, selected));
     auto &queue = oracle.at(key);
     for (uint32_t member : captured) {
@@ -159,7 +155,6 @@ int main() {
       f.pending[slot].pending_mask &= ~(1u << bit);
     }
     if (queue.empty()) oracle.erase(key);
-    assert(std::equal(std::begin(before), std::end(before), f.logical_remaining));
     dispatched += selected.count;
     splits += selected.group_count > 16;
     check();
@@ -169,28 +164,39 @@ int main() {
     std::fill(std::begin(f.fifo.active_position), std::end(f.fifo.active_position), 0u);
     f.fifo.active_count = 0;
     for (auto &header : f.pending) header.pending_mask = 0;
-    std::fill(std::begin(f.logical_remaining), std::end(f.logical_remaining), 0u);
     oracle.clear();
     check();
   };
 
   assert(select(0).op_id == -1);
-  // Decode contributes four heads; the next prefill contributes sixteen.
-  // A physical capacity-16 prefix therefore splits slot 1 after its third token.
-  append(0, 301, 1, 0, 100, 7);
-  append(1, 301, 4, 0, 110, 13);
-  auto first = select(110);
-  assert(first.op_id == 301 && first.group_count == 20 && first.count == 16);
-  assert(first.slots[15] == 1 && first.tokens[15] == 2 && first.branches[15] == 3);
+  // Prefill and decode both contribute exactly one member per KV head. With
+  // three heads, a full descriptor also takes head 0 of the sixth slot. Its
+  // heads 1 and 2 are left in the FIFO for the timeout dispatch.
+  constexpr uint32_t heads = NAS_ATTENTION_KV_HEADS;
+  constexpr uint32_t capacity = EXPERIMENTAL_MOE_BATCH_CAPACITY;
+  constexpr uint32_t last_slot = capacity / heads;
+  constexpr uint32_t heads_in_first = capacity % heads;
+  for (uint32_t slot = 0; slot <= last_slot; ++slot)
+    append(slot, 301, slot % 2 == 0 ? 1 : P, 0, 100 + slot, 7 + slot);
+  auto first = select(100 + last_slot);
+  assert(first.op_id == 301 && first.count == capacity);
+  assert(first.group_count == (last_slot + 1) * heads);
+  for (uint32_t i = 0; i < first.count; ++i) {
+    assert(first.slots[i] == i / heads);
+    assert(first.tokens[i] == 0 && first.branches[i] == i % heads);
+  }
   commit(first);
-  assert(f.pending[1].pending_mask == 0xf000u);
-  assert(f.logical_remaining[1] == 16u); // Dispatch did not complete those members.
-  assert(select(1109).op_id == -1);
-  auto tail = select(1110);
-  assert(tail.op_id == 301 && tail.count == 4 && tail.reason == 2);
-  assert(tail.slots[0] == 1 && tail.tokens[0] == 3 && tail.branches[0] == 0);
+  uint32_t pending_heads = (1u << heads) - (1u << heads_in_first);
+  assert(f.pending[last_slot].pending_mask == pending_heads);
+  assert(select(1099 + last_slot).op_id == -1);
+  auto tail = select(1100 + last_slot);
+  assert(tail.op_id == 301 && tail.count == heads - heads_in_first && tail.reason == 2);
+  for (uint32_t i = 0; i < tail.count; ++i) {
+    assert(tail.slots[i] == last_slot && tail.tokens[i] == 0);
+    assert(tail.branches[i] == heads_in_first + i);
+  }
   commit(tail);
-  assert(f.pending[0].pending_mask == 0 && f.pending[1].pending_mask == 0);
+  assert(f.pending[last_slot].pending_mask == 0);
 
   reset();
   // Operation IDs exceed 255 and do not encode kind. SiLU and top-k own one
@@ -230,7 +236,7 @@ int main() {
   assert(!experimental_moe_fifo_append(f.fifo, EXPERIMENTAL_MOE_SELECTION_BINS, 0, 1));
   assert(!experimental_moe_fifo_append(f.fifo, 0, N, 1));
   check();
-  std::cout << "PASS all-ops FIFO: top_k=1, kv_heads=4, P=4, member_stride=" << M
+  std::cout << "PASS all-ops FIFO: top_k=1, kv_heads=" << heads << ", P=4, member_stride=" << M
             << ", high op IDs, partial attention bin, mixed row families, reset; "
             << selections << " selections, " << dispatched << " dispatched members, "
             << splits << " oversized bin(s)\n";
