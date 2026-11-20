@@ -8,11 +8,23 @@ FIELDS = ('timestamp_ns', 'kind', 'epoch', 'task_or_slot', 'data', 'worker',
           'extra', 'sm', 'block', 'thread', 'reserved', 'published')
 MEMBER_EVENTS = (80, 81, 87, 82, 83)
 DESCRIPTOR_EVENTS = (76, 73, 74, 92, 75)  # enqueue, start, finish, publish, retire
+ARGMAX_REDUCTION = 93  # The worker took this member's vocabulary reduction branch.
 
 
 def decode_member(extra):
     return dict(member=extra & 31, remaining=(extra >> 5) & 63,
                 op_id=(extra >> 11) & 2047, expert=(extra >> 22) & 255)
+
+
+def validate_argmax_pass(members, branch_stride):
+    """Every token retires. Exactly the last one enters the native reduction."""
+    rows = members[0]['active_rows']
+    expected = [token * branch_stride for token in range(rows)]
+    assert sorted(m['member'] for m in members) == expected, 'Missing argmax token member'
+    for m in members:
+        assert (ARGMAX_REDUCTION in m) == (m['member'] == expected[-1]), 'Wrong argmax reduction'
+        if ARGMAX_REDUCTION in m:
+            assert m[87] <= m[ARGMAX_REDUCTION] <= m[82], 'Argmax outside worker execution'
 
 
 def validate_descriptor(decision, events, group, kind):
@@ -35,15 +47,19 @@ def validate_descriptor(decision, events, group, kind):
         for previous, following in zip(group, group[1:]):
             assert previous[82] <= following[87], ('Overlapping attention calls', sequence)
         decision['token_head_pairs'] = sum(m['active_rows'] for m in group)
+    elif kind == 'argmax':
+        decision['reductions'] = sum(ARGMAX_REDUCTION in m for m in group)
     decision.update(pool_index=events[92][3], worker=worker, enqueued_ns=enqueue,
                     begin_ns=start, end_ns=finish, publication_probe_ns=publication,
                     retired_ns=retire, mixed_prefill_decode=len({m['active_rows'] > 1 for m in group}) > 1)
 
 
-def validate_records(records, graph, mapping, manifest):
+def validate_records(records, graph, mapping, manifest, member_branches=4):
     by_data = {row['data']: row for row in mapping}
     operators = {row['op_id']: row for row in manifest['families'] if row['op_id'] is not None}
     enabled_data = {d for row in manifest['families'] if row['enabled'] for d in row['data_ids']}
+    argmax_by_slot = {by_data[d]['slot']: d for op in operators.values()
+                      if op['enabled'] and op['kind'] == 'argmax' for d in op['data_ids']}
     members, logical, ordinary = {}, {}, {}
     latest_selection, descriptor_for_member = {}, {}
     decisions, descriptor_events, per_descriptor = {}, defaultdict(dict), defaultdict(list)
@@ -60,7 +76,7 @@ def validate_records(records, graph, mapping, manifest):
             events[kind] = (timestamp, task, worker, extra)
         elif kind == 72:
             latest_selection[epoch, data] = extra
-        elif kind in MEMBER_EVENTS or kind == 84:
+        elif kind in MEMBER_EVENTS or kind in (84, ARGMAX_REDUCTION):
             decoded = decode_member(extra)
             key = (epoch, data, decoded['member'])
             assert data in enabled_data, 'Member event belongs to an ordinary family'
@@ -86,12 +102,21 @@ def validate_records(records, graph, mapping, manifest):
                 state['worker'] = worker
             elif kind == 82:
                 assert state['worker'] == worker, ('Member finished on another worker', key)
+            elif kind == ARGMAX_REDUCTION:
+                assert operators[decoded['op_id']]['kind'] == 'argmax' and state['worker'] == worker
             elif kind == 83:
                 state['remaining_after'] = decoded['remaining']
         elif kind in (4, 5) and data in by_data and data not in enabled_data:
             item = ordinary.setdefault((epoch, data), {'worker': worker})
             assert kind not in item, 'Repeated ordinary task execution'
             item[kind] = timestamp
+        elif kind in (38, 39) and task in argmax_by_slot:
+            # ContextIO saves a prediction (39) or prepares the next pass (38)
+            # only after the previous argmax has retired every member of this slot.
+            finished_epoch = epoch if kind == 39 else epoch - 1
+            if finished_epoch:
+                joined = logical.get((finished_epoch, argmax_by_slot[task]))
+                assert joined is not None and joined <= timestamp, ('Slot advanced before argmax join', task, finished_epoch)
     per_logical = defaultdict(list)
     for key, member in members.items():
         assert all(kind in member for kind in MEMBER_EVENTS), ('Missing member lifecycle record', key)
@@ -104,10 +129,13 @@ def validate_records(records, graph, mapping, manifest):
         assert sorted(m['remaining_after'] for m in group) == list(range(len(group))), 'Join counter missed or repeated members'
         assert all(m['remaining'] == len(group) for m in group), 'Admission count differs from logical member count'
         assert len({m['active_rows'] for m in group}) == 1, ('Chunk length changed during a logical op', key)
-        if operators[group[0]['op_id']]['kind'] == 'attention':
+        kind = operators[group[0]['op_id']]['kind']
+        if kind == 'attention':
             # The native joined cache view is [1, page_size, KV heads, head_dim].
             num_heads = graph['all_data'][key[1]]['inputs'][1]['dims'][2]
             assert sorted(m['member'] for m in group) == list(range(num_heads)), ('Expected one member per KV head', key)
+        elif kind == 'argmax':
+            validate_argmax_pass(group, member_branches)
         starts[key] = min(m[80] for m in group)
         ends[key] = logical[key]
     for key, task in ordinary.items():
@@ -149,7 +177,7 @@ def export_records(records, graph, mapping, manifest, directory, member_branches
         writer = csv.writer(stream)
         writer.writerow(FIELDS)
         writer.writerows(records)
-    details = validate_records(records, graph, mapping, manifest)
+    details = validate_records(records, graph, mapping, manifest, member_branches)
     origin = min(row[0] for row in records)
     events = [dict(ph='M', pid=1, name='process_name', args=dict(name='NAS explicit-family bins'))]
     tracks = {}
@@ -186,8 +214,12 @@ def export_records(records, graph, mapping, manifest, directory, member_branches
         span(track, 'descriptor preparation', member[81], descriptor['enqueued_ns'])
         span(track, 'worker queue', descriptor['enqueued_ns'], descriptor['begin_ns'])
         span(track, 'CTA setup or earlier members', descriptor['begin_ns'], member[87])
-        execution_label = ('native whole-chunk head call' if kind == 'attention' else
-                           'containing native kernel call')
+        execution_label = 'containing native kernel call'
+        if kind == 'attention':
+            execution_label = 'native whole-chunk head call'
+        elif kind == 'argmax':
+            execution_label = ('descriptor execution / argmax row reduced' if ARGMAX_REDUCTION in member
+                               else 'descriptor execution / argmax row skipped')
         span(track, execution_label, member[87], member[82], worker=member['worker'])
         span(track, 'completed / controller retirement', member[82], member[83])
     for (epoch, data), done in details['ends'].items():
@@ -221,6 +253,10 @@ def export_records(records, graph, mapping, manifest, directory, member_branches
             timeout_dispatches=sum(b['reason'] == 2 for b in bins))
         if op['kind'] == 'attention':
             summary[op['name']]['token_head_pairs'] = sum(b['token_head_pairs'] for b in bins)
+        elif op['kind'] == 'argmax':
+            reductions = sum(b['reductions'] for b in bins)
+            summary[op['name']].update(reductions=reductions,
+                skipped_members=summary[op['name']]['selected_members'] - reductions)
     # One controller records retirements in handling order, including when
     # two timestamps tie. Compare that order with dispatch sequence per slot.
     retire_order = {row[2]: index for index, row in enumerate(records) if row[1] == 75}
@@ -255,7 +291,7 @@ def export_records(records, graph, mapping, manifest, directory, member_branches
         descriptor_retirements=sum(s['descriptor_retirements'] for s in summary.values()),
         by_family=summary,
         attention_execution='One worker CTA executes one native call per selected chunk/KV head in descriptor order',
-        member_timing='87 to 82 brackets each attention head call and the containing kernel call for other operations',
+        member_timing='87 to 82 brackets each attention head call and the containing worker execution for other members. Event 93 marks an actual argmax reduction.',
         queue_timing='76 and 92 are emitted immediately before the queue release operations')
     (out / 'trace.perfetto.json').write_text(json.dumps(dict(traceEvents=events)))
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')

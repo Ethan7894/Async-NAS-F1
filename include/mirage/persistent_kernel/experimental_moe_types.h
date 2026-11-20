@@ -112,7 +112,8 @@ enum ExperimentalBatchKind : uint32_t {
   EXPERIMENTAL_BATCH_ROUTER = 10,
   EXPERIMENTAL_BATCH_ATTENTION = 11,
   EXPERIMENTAL_BATCH_LM_HEAD = 12,
-  EXPERIMENTAL_BATCH_KINDS = NAS_BATCH_ALL_OPS ? 13 : 4,
+  EXPERIMENTAL_BATCH_ARGMAX = 13,
+  EXPERIMENTAL_BATCH_KINDS = NAS_BATCH_ALL_OPS ? 14 : 4,
 };
 #ifndef NAS_MOE_LAYERS
 #define NAS_MOE_LAYERS 1
@@ -267,6 +268,7 @@ struct alignas(16) ExperimentalMoeBatch {
   // Row operations and dense projections read/write t. SiLU and the weighted
   // sum address all R branch vectors inside their adapter. For attention,
   // token is zero and the copied TaskDesc selects a head of the whole chunk.
+  // Argmax uses its native TaskDesc to write one prediction at index slot.
   // This mixes prefill/decode members without moving activation buffers.
   alignas(16) uint32_t input_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) uint32_t output_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];

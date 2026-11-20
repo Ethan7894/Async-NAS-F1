@@ -15,7 +15,7 @@ def main():
     parser.add_argument('--packed-weights', type=Path, default=DEFAULT_PACKED)
     parser.add_argument('--dense-batching', choices=['none', 'qkv', 'wo', 'both'], default='none')
     parser.add_argument('--all-ops-mode', choices=['baseline', 'norm', 'topk', 'norm_topk', 'all'],
-                        help='Select binned families. Mode all includes final RMSNorm and the LM head.')
+                        help='Select binned families. Mode all also bins final RMSNorm, the LM head, and argmax.')
     parser.add_argument('--row-batch-rows', type=int, default=1)
     parser.add_argument('--row-timeout-us', type=int, default=0)
     args = parser.parse_args()

@@ -259,7 +259,7 @@ def main():
         binned_readout = [row['name'] for row in manifest['families']
                           if row['enabled'] and row['name'] in graph_code.READOUT_STAGES]
         if args.mode == 'all':
-            assert set(binned_readout) == {'readout_norm', 'readout_logits'}
+            assert set(binned_readout) == set(graph_code.READOUT_STAGES)
         for name, value in [('native_graph.json', graph), ('mapping.json', mapping),
                             ('graph_validation.json', validation), ('families.json', manifest)]:
             save(out / name, value)
@@ -295,6 +295,9 @@ def main():
         expected_sequences, expected_hidden, expected_tokens = reference(torch, packed, prompts)
         # Prefill consumes the whole prompt and decode consumes each prediction before EOS.
         readout_token_rows = sum(len(seq) - 1 for seq in expected_sequences)
+        # Only the last row of each full prompt chunk and the sole decode row predict.
+        skipped_argmax_rows = sum((len(prompt) // P) * (P - 1) for prompt in prompts)
+        expected_argmax_calls = readout_token_rows - skipped_argmax_rows
         torch.save(dict(sequences=expected_sequences, hidden=expected_hidden.cpu(),
                         predicted=expected_tokens.cpu()), out / 'reference.pt')
         reports, previous = [], None
@@ -332,6 +335,9 @@ def main():
                 for name in binned_readout:
                     family = trace_report['by_family'][name]
                     assert family['selected_members'] == readout_token_rows, name
+                    if name == 'predicted_tokens':
+                        assert family['reductions'] == expected_argmax_calls, name
+                        assert family['skipped_members'] == skipped_argmax_rows, name
             if args.mode == 'all':
                 # Each slot ran a full prompt chunk. On decode the binned stages update
                 # only row zero, so the other rows still hold their last prefill result.
@@ -388,6 +394,8 @@ def main():
                 numerical_tolerance=dict(rtol=5e-3, atol=1e-3),
                 exact_token_transition=True, binned_readout=binned_readout,
                 readout_token_rows=readout_token_rows,
+                expected_argmax_calls=expected_argmax_calls,
+                expected_skipped_argmax_rows=skipped_argmax_rows,
                 numerical_failures=failures, matched_baseline=bool(args.baseline))
             if trace_report is not None:
                 result['trace'] = trace_report

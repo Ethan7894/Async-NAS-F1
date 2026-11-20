@@ -7,7 +7,8 @@ All modes name the same families, so operation IDs stay stable.
 import os
 import re
 
-NEW_KINDS = ('norm', 'topk', 'embedding', 'add', 'silu', 'sum', 'router', 'attention', 'lm_head')
+NEW_KINDS = ('norm', 'topk', 'embedding', 'add', 'silu', 'sum', 'router', 'attention',
+             'lm_head', 'argmax')
 MODES = {
     'baseline': set(),
     'norm': {'norm'},
@@ -15,7 +16,7 @@ MODES = {
     'norm_topk': {'norm', 'topk'},
     'all': set(NEW_KINDS),
 }
-READOUT = {'readout_norm': 'norm', 'readout_logits': 'lm_head', 'predicted_tokens': 'ordinary'}
+READOUT = {'readout_norm': 'norm', 'readout_logits': 'lm_head', 'predicted_tokens': 'argmax'}
 PROJECTIONS = {'gate_up': 0, 'down': 1, 'qkv': 2, 'projected': 3}
 ROW_KINDS = {
     'input_norm': 'norm', 'post_norm': 'norm',

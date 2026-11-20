@@ -49,6 +49,7 @@ static char const *experimental_batch_kind_name(uint32_t kind) {
     case EXPERIMENTAL_BATCH_ROUTER: return "router";
     case EXPERIMENTAL_BATCH_ATTENTION: return "attention";
     case EXPERIMENTAL_BATCH_LM_HEAD: return "lm_head";
+    case EXPERIMENTAL_BATCH_ARGMAX: return "argmax";
     default: return "unknown";
   }
 }
@@ -113,6 +114,7 @@ static bool experimental_batch_type_matches(uint32_t kind, TaskType type) {
     case EXPERIMENTAL_BATCH_ROUTER:
     case EXPERIMENTAL_BATCH_LM_HEAD: return type == TASK_LINEAR_SWAPAB_HOPPER;
     case EXPERIMENTAL_BATCH_ATTENTION: return type == TASK_ATTENTION_SLOT_HOPPER;
+    case EXPERIMENTAL_BATCH_ARGMAX: return type == TASK_ARGMAX_ROW;
     default: return experimental_moe_kind(type) == static_cast<int>(kind);
   }
 }
@@ -418,6 +420,18 @@ static void init_experimental_moe(
         same_pointer(op.input, base(x, size_t(P) * R * H * 2));
         typed_pointer(op.routing_weights, base(data[d].inputs[1], size_t(P) * R * 4));
         same_pointer(op.output, base(y, size_t(P) * H * 2));
+        break;
+      case EXPERIMENTAL_BATCH_ARGMAX:
+        if (family.num_inputs != 1 || family.num_outputs != 1 || x.num_dims != 2 || x.dim[1] <= 0)
+          throw std::runtime_error("Argmax requires a logits chunk and a scalar prediction");
+        if (op.input_width == 0) op.input_width = x.dim[1];
+        op.output_width = 1;
+        tensor(x, mirage::type::DT_BFLOAT16, {P, int(op.input_width)});
+        tensor(y, mirage::type::DT_INT64, {1, 1});
+        // Each slot owns P logits rows and one token ID. The native TaskDesc
+        // already points at both views; no per-member pointers are needed.
+        same_pointer(op.input, base(x, size_t(P) * op.input_width * sizeof(__nv_bfloat16)));
+        same_pointer(op.output, base(y, sizeof(int64_t)));
         break;
       case EXPERIMENTAL_BATCH_ATTENTION: {
         if (task.task_metadata.merge_task_offset != 1)

@@ -62,6 +62,22 @@ def fixture():
 
 
 class TraceTests(unittest.TestCase):
+    def test_argmax_reduces_only_the_last_active_member(self):
+        for rows in (1, 4):
+            with self.subTest(active_rows=rows):
+                members = [{'member': token * 4, 'active_rows': rows, 87: 10, 82: 20}
+                           for token in range(rows)]
+                members[-1][trace.ARGMAX_REDUCTION] = 15
+                trace.validate_argmax_pass(members, branch_stride=4)
+                if rows > 1:
+                    members[0][trace.ARGMAX_REDUCTION] = 12
+                    with self.assertRaisesRegex(AssertionError, 'Wrong argmax reduction'):
+                        trace.validate_argmax_pass(members, branch_stride=4)
+                    del members[0][trace.ARGMAX_REDUCTION]
+                del members[-1][trace.ARGMAX_REDUCTION]
+                with self.assertRaisesRegex(AssertionError, 'Wrong argmax reduction'):
+                    trace.validate_argmax_pass(members, branch_stride=4)
+
     def test_extended_identity(self):
         decoded = trace.decode_member(extra(31, 32, 1023, 127))
         self.assertEqual(decoded, dict(member=31, remaining=32, op_id=1023, expert=127))

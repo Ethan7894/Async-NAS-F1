@@ -45,8 +45,9 @@ class FamilyManifestTests(unittest.TestCase):
             expected = ids
             for row in manifest['families']:
                 if row['name'] == 'predicted_tokens':
-                    self.assertFalse(row['enabled'])
-                    self.assertIsNone(row['op_id'])
+                    self.assertEqual(row['kind'], 'argmax')
+                    self.assertEqual(row['enabled'], mode == 'all')
+                    self.assertIsNotNone(row['op_id'])
                 if row['kind'] == 'norm':
                     self.assertEqual(row['enabled'], mode in ('norm', 'norm_topk', 'all'))
             named = {r['name']: r['op_id'] for r in manifest['families']}
@@ -55,16 +56,18 @@ class FamilyManifestTests(unittest.TestCase):
             self.assertNotEqual(named['layer0_input_norm'], named['layer0_post_norm'])
             self.assertNotEqual(named['readout_norm'], named['layer0_input_norm'])
             self.assertNotEqual(named['readout_logits'], named['readout_norm'])
+            self.assertNotEqual(named['predicted_tokens'], named['readout_logits'])
             lm_head = next(r for r in manifest['families'] if r['name'] == 'readout_logits')
             self.assertEqual(lm_head['kind'], 'lm_head')
             self.assertEqual(lm_head['enabled'], mode == 'all')
             if mode == 'all':
-                self.assertEqual(manifest['ordinary_readout'], ['predicted_tokens'])
+                self.assertEqual(manifest['ordinary_readout'], [])
 
     def test_48_layers_exceed_old_trace_identity(self):
         manifest = families.configure_families(graph(48), 'all', 48)
         self.assertGreater(max(r['op_id'] or 0 for r in manifest['families']), 255)
         self.assertEqual(sum(r['kind'] == 'norm' for r in manifest['families']), 97)
+        self.assertEqual(sum(r['kind'] == 'argmax' for r in manifest['families']), 1)
 
     def test_explicit_gather_keeps_the_old_slot_indexed_readout(self):
         manifest = families.configure_families(graph(2, gather_last=True), 'all', 2)

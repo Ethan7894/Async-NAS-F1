@@ -84,6 +84,7 @@ __device__ __forceinline__ ExperimentalMoeBatch &experimental_moe_batch(
 // 85 diagnostic hold begins, 86 diagnostic hold ends, 87 execution starts.
 // In all-family traces, 80 also carries active chunk rows in its upper word.
 // Event 92 marks a worker's one completion publication for the descriptor.
+// Event 93 marks the last active token's call to the native argmax reduction.
 // Only event 83 counts a
 // member: event 82 precedes completion publication and cannot release consumers.
 __device__ __forceinline__ uint32_t experimental_moe_branch_trace_extra(
@@ -695,6 +696,24 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
           nas_moe_probe::dense_linear<EXPERIMENTAL_DENSE_LM_K, EXPERIMENTAL_DENSE_LM_N>(
               op.weight_map, op.input, batch.routing, batch.mask,
               op.output, batch.input_rows, batch.count, batch.output_rows);
+          break;
+        case EXPERIMENTAL_BATCH_ARGMAX:
+          for (uint32_t m = 0; m < batch.count; ++m) {
+            auto const &member = batch.members[m];
+            // Every token retires normally. Only the last active token needs
+            // to write the next ID. Rows stay fixed until retirement, so all
+            // CTA threads take the same branch before touching any logits.
+            uint32_t rows = request_slot_active_rows(config, member.slot);
+            if (member.token + 1 != rows) continue;
+            TaskId task_id = config.data_to_task_id[member.data_id];
+#ifdef NAS_MOE_BRANCH_TRACE
+            if (threadIdx.x == 0)
+              ETRACE(93, member.epoch, task_id, member.data_id, worker,
+                     experimental_moe_member_trace(config, batch, m));
+#endif
+            _execute_task(&config.all_tasks[task_id], config);
+            __syncthreads();  // Finish reading reduction scratch before the next slot reuses it.
+          }
           break;
         case EXPERIMENTAL_BATCH_ATTENTION:
           // Each call uses one slot's private cache and all its active tokens
