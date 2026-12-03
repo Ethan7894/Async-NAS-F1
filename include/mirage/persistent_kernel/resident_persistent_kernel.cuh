@@ -478,11 +478,21 @@ __global__ void prepare_kernel(ResidentRuntimeConfig config,
       config.experimental_moe->selection.count[key] = 0u;
 #endif
     for (unsigned int b = blockIdx.x * blockDim.x + threadIdx.x;
-         b < EXPERIMENTAL_MOE_POOL; b += blockDim.x * gridDim.x)
+         b < EXPERIMENTAL_MOE_POOL; b += blockDim.x * gridDim.x) {
       config.experimental_moe->batches[b].live = 0u;
+#if NAS_SCHED_VIRTUAL_TIME
+      config.experimental_moe->finish_stamps[b] = {};
+      config.experimental_moe->finish_stamps[b].target = nas_virtual_time::unknown;
+#endif
+    }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
       config.experimental_moe->in_flight = 0u;
       config.experimental_moe->next_sequence = 0u;
+#if NAS_SCHED_VIRTUAL_TIME
+      // Preparation finishes before either persistent kernel starts. The
+      // controller establishes the origin when it handles bootstrap.
+      config.experimental_moe->virtual_clock = {};
+#endif
     }
   }
 #endif
@@ -1013,17 +1023,41 @@ publish_scheduler_event(ResidentRuntimeConfig const &config,
 #endif
 }
 
+__device__ __forceinline__ ResidentCompletionRing resident_completion_ring(
+    ResidentRuntimeConfig const &config, int completion_queue_id) {
+  return {
+      config.completion_queues[completion_queue_id],
+      &config.completion_queue_next_free_data_id[completion_queue_id],
+      &config.completion_queue_last_ready_data_id[completion_queue_id],
+      config.per_completion_queue_len};
+}
+
+#if NAS_SCHED_VIRTUAL_TIME && defined(MIRAGE_END_TRACE)
+__device__ __forceinline__ nas_virtual_time::Sample experimental_moe_publish_stamped_completion(
+    ResidentCompletionRing const &ring, unsigned long long ticket,
+    nas_virtual_time::VirtualClock &clock, nas_virtual_time::FinishStamp &stamp) {
+  // A preceding writer can hold the readable tail after this payload is
+  // stored. Sample publication only when this ticket owns the tail.
+  while (nas_virtual_time::atomic(*ring.ready).load(cuda::memory_order_acquire) != ticket)
+    __nanosleep(64);
+  // A pause or resume must not fall between the diagnostic sample and the
+  // release that makes this completion visible. The wait above is outside the lock.
+  clock.lock.take();
+  auto publication = clock.sample_locked(nas_virtual_time::wall_now());
+  stamp.publication = publication.virt;
+  atom_add_release_gpu_u64(ring.ready, 1);
+  clock.lock.release();
+  return publication;
+}
+#endif
+
 __device__ __forceinline__ void
 publish_completion_item(ResidentRuntimeConfig const &config,
                         int completion_queue_id,
                         DataId data_id,
                         uint32_t iteration_num) {
-  ResidentCompletionRing ring{
-      config.completion_queues[completion_queue_id],
-      &config.completion_queue_next_free_data_id[completion_queue_id],
-      &config.completion_queue_last_ready_data_id[completion_queue_id],
-      config.per_completion_queue_len};
-  ring.push(make_completion_item(iteration_num, data_id));
+  resident_completion_ring(config, completion_queue_id)
+      .push(make_completion_item(iteration_num, data_id));
 }
 
 __device__ __forceinline__ void

@@ -8,6 +8,9 @@ SOURCE = Path(__file__).resolve().parents[1] / 'experiments/all_ops_bins/trace.p
 spec = importlib.util.spec_from_file_location('all_ops_trace', SOURCE)
 trace = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trace)
+spec = importlib.util.spec_from_file_location('all_ops_virtual_time', SOURCE.with_name('virtual_time.py'))
+virtual = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(virtual)
 
 
 def extra(member, remaining, op=600, expert=0):
@@ -62,6 +65,33 @@ def fixture():
 
 
 class TraceTests(unittest.TestCase):
+    def test_virtual_export_keeps_exact_cutoffs_and_member_order(self):
+        # Wall time advances 105 ns during pauses and 20 ns between them.
+        rows = [(1000, 94, 1, 0, -1, 2, 0),
+                (1002, 38, 1, 0, -1, -1, 0), (1003, 38, 1, 1, -1, -1, 64),
+                (1000, 77, 1, 99, 1, 0, 5), (1100, 95, 1, 0, 20, -1, 0),
+                (1120, 94, 2, 20, 20, 1, 0), (1121, 96, 1, 0, 3, 0, 18),
+                (1122, 97, 1, 15, 19, 0, 20), (1123, 75, 1, 99, -1, -1, 2),
+                (1125, 95, 2, 20, -1, -1, 0)]
+        details = dict(descriptors={1: dict(op_id=99, worker=0, pool_index=0)},
+                       operators={99: dict(name='gate_up')}, by_data={0: dict(slot=0), 1: dict(slot=1)},
+                       per_descriptor={1: [dict(expert=5, data=d, epoch=1, member=4) for d in (1, 0)]})
+        timeline = virtual.virtual_timeline(rows, details, 4)
+        summary = timeline['summary']
+        self.assertEqual([summary[k] for k in ('scheduler_wall_ns', 'frozen_ns', 'virtual_elapsed_ns')],
+                         [125, 105, 20])
+        self.assertEqual(timeline['decisions'][1]['armed_deadline_virtual_ns'], 20)
+        batch, = timeline['batches']
+        self.assertEqual([m['request'] for m in batch['members']], [1, 0])
+        self.assertEqual(batch['target_to_decision_ns'], 2)
+        changed = dict(batch, start_virtual_ns=4, finish_target_ns=19)
+        self.assertIsNone(virtual.first_difference([batch], [changed], virtual.IDENTITY))
+        self.assertEqual(virtual.first_difference([batch], [changed], virtual.TIMES)['sequence'], 1)
+        # Reversing an immutable member ordering is a different dispatch even
+        # when all the worker's measured times agree.
+        changed = dict(batch, members=list(reversed(batch['members'])))
+        self.assertEqual(virtual.first_difference([batch], [changed], virtual.IDENTITY)['fields'], ['members'])
+
     def test_argmax_reduces_only_the_last_active_member(self):
         for rows in (1, 4):
             with self.subTest(active_rows=rows):

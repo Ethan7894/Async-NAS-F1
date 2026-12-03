@@ -134,7 +134,13 @@ static void init_experimental_moe(
     marked_dense = marked_dense || kind == EXPERIMENTAL_BATCH_QKV ||
                    kind == EXPERIMENTAL_BATCH_WO;
   }
-  if (!found) return;
+  if (!found) {
+#if NAS_SCHED_VIRTUAL_TIME
+    throw std::runtime_error("Virtual scheduling requires an enabled binned family for every model DataId");
+#else
+    return;
+#endif
+  }
 #ifdef NAS_MOE_OCCUPANCY
   // This optional recorder still describes W13/W2 only. Reject marked graphs
   // even with dense batching off, keeping the four comparison modes matched.
@@ -314,6 +320,12 @@ static void init_experimental_moe(
   int const H = EXPERIMENTAL_MOE_H, I = EXPERIMENTAL_MOE_I, E = EXPERIMENTAL_MOE_EXPERTS;
   for (size_t d = 0; d < data.size(); ++d) {
     auto binding = family_to_op.find(data[d].resident_task_id);
+#if NAS_SCHED_VIRTUAL_TIME
+    if (binding == family_to_op.end() || !host.operators[binding->second].enabled)
+      throw std::runtime_error("Virtual scheduling requires an enabled binned family for DataId " +
+                               std::to_string(d) + " (resident family " +
+                               std::to_string(data[d].resident_task_id) + ")");
+#endif
     if (binding == family_to_op.end()) continue; // Explicitly ordinary family.
     uint32_t op_id = binding->second, slot = slots[d];
     auto &op = host.operators[op_id];

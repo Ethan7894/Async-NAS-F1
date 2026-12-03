@@ -62,6 +62,8 @@ struct Settings {
   Time decision_cost = 0;
   Time upstream_duration = us(10);
   Time upstream_ring_delay = 0; // Wall time between becoming due and becoming readable.
+  Time w13_timeout = us(20);
+  Time first_idle_poll = 0; // Optional late observation after the bootstrap decision.
   uint32_t descriptors = EXPERIMENTAL_MOE_POOL;
   Time duration(Operation op) const { return op == W13 ? us(12) : upstream_duration; }
 };
@@ -224,7 +226,7 @@ public:
     for (Operation op : {W13, Upstream}) {
       ops[op].present = ops[op].enabled = 1;
       ops[op].threshold = op == W13 ? 2 : 1;
-      ops[op].timeout_ns = us(20);
+      ops[op].timeout_ns = settings.w13_timeout;
     }
   }
 
@@ -233,6 +235,12 @@ public:
     decide(arrivals, cursor); // Bootstrap at virtual time zero.
     for (;;) {
       Time worker_event = poll_workers();
+      if (clock.virtual_now() < settings.first_idle_poll) {
+        // Workers continue executing and publishing while the controller has
+        // yet to observe the deadline or completion tail.
+        clock.advance_wall_to(std::min(worker_event, clock.wall_when(settings.first_idle_poll)));
+        continue;
+      }
       Time wake = cursor < arrivals.size() ? arrivals[cursor].time : never;
       if (in_flight < settings.descriptors) {
         for (uint32_t i = 0; i < fifo.active_count; ++i) {

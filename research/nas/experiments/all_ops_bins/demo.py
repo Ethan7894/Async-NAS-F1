@@ -115,6 +115,9 @@ def compilation(args, output, trace, queue_size, wake_stats=None):
             f'-DNAS_MOE_SCHED_QUEUE_LEN={1 << (2 * args.requests * 64 + 3).bit_length()}']
         if wake_stats is not None:
             flags.append(f'-DNAS_MOE_WAKE_STATS_ADDRESS={wake_stats.data_ptr()}ULL')
+        if args.virtual_time:
+            flags += ['-DNAS_SCHED_VIRTUAL_TIME=1',
+                      f'-DNAS_SCHED_DECISION_DELAY_NS={args.decision_delay_us * 1000}ULL']
         if trace is not None:
             flags += [f'-I{ROOT / "demo/context_io"}', '-DMIRAGE_END_TRACE',
                 f'-DEND_TRACE_BUFFER_ADDRESS={trace.data_ptr()}ULL',
@@ -142,6 +145,17 @@ def norm(value, weight):
 
 def linear(value, weight):
     return (value.float() @ weight.float().T).bfloat16()
+
+
+def compare_outputs(torch, actual, expected):
+    mask = torch.isfinite(actual['saved'])
+    same_mask = torch.equal(mask, torch.isfinite(expected['saved']))
+    a, b = actual['saved'][mask], expected['saved'][mask]
+    return dict(lengths_equal=torch.equal(actual['lengths'], expected['lengths']),
+                tokens_equal=torch.equal(actual['generated'], expected['generated']),
+                finite_mask_equal=same_mask, hidden_exact=same_mask and torch.equal(a, b),
+                hidden_within_tolerance=same_mask and torch.allclose(a, b, rtol=5e-3, atol=1e-3),
+                max_hidden_abs_error=float((a.float() - b.float()).abs().max()))
 
 
 def reference(torch, packed, prompts):
@@ -203,6 +217,10 @@ def main():
     parser.add_argument('--descriptors', type=int, default=16)
     parser.add_argument('--trials', type=int, default=2, help='Reset/reuse the compiled invocation')
     parser.add_argument('--trace', action='store_true')
+    parser.add_argument('--virtual-time', action='store_true',
+                        help='Freeze the offline all-ops FIFO clock during scheduler decisions')
+    parser.add_argument('--decision-delay-us', type=int, default=0,
+                        help='Extra wall microseconds inside each virtual-time decision')
     parser.add_argument('--wake-stats', action='store_true',
                         help='Count FIFO idle polls, wake reasons, decisions, scans and publications')
     parser.add_argument('--trace-capacity', type=int, default=2000000)
@@ -216,6 +234,10 @@ def main():
     KV_HEADS = args.kv_heads
     if args.slots < 16 or args.slots % 16 or args.requests < args.slots:
         parser.error('Use a multiple of 16 slots and at least one request per slot')
+    if args.virtual_time and args.mode != 'all':
+        parser.error('--virtual-time requires --mode all')
+    if args.decision_delay_us < 0 or (args.decision_delay_us and not args.virtual_time):
+        parser.error('--decision-delay-us requires a nonnegative delay and --virtual-time')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     status = dict(generated=False, compiled=False, executed=False, passed=False)
@@ -239,14 +261,19 @@ def main():
         torch.cuda.set_device(0)
         torch.set_num_threads(4)
         torch.backends.cuda.matmul.allow_tf32 = False
-        if not Path(mi.__file__).resolve().is_relative_to(ROOT):
-            raise RuntimeError('Mirage must be imported from this isolated checkout')
+        for module in (mi, mirage.core):
+            if not Path(module.__file__).resolve().is_relative_to(ROOT):
+                raise RuntimeError(f'Expected a Mirage import from {ROOT}, found {module.__file__}')
         save(out / 'environment.json', dict(python=sys.executable, mirage=mi.__file__,
             extension=mirage.core.__file__, torch=torch.__version__, gpu=str(torch.cuda.get_device_properties(0)),
             node=os.uname().nodename, job=os.getenv('SLURM_JOB_ID'), slots=args.slots,
             workers=args.workers, descriptors=args.descriptors, requests=args.requests,
             P=P, H=H, I=I, top_k=R, layers=LAYERS, kv_heads=KV_HEADS, q_per_kv=G,
-            mode=args.mode, seed=SEED, timing='Diagnostic synthetic correctness run'))
+            mode=args.mode, seed=SEED, virtual_time=args.virtual_time,
+            decision_delay_us=args.decision_delay_us, trace=args.trace, wake_stats=args.wake_stats,
+            projection_threshold=2, projection_timeout_us=100, row_threshold=1, row_timeout_us=0,
+            baseline=str(args.baseline.resolve()) if args.baseline else None,
+            timing='CUDA event elapsed time around the invocation'))
         graph_code = graph_module()
         packed = weights(torch)
         prompts = workload(args.requests)
@@ -338,7 +365,8 @@ def main():
                 records = min(max(int(raw_trace[0, 0]), 0) + 1, raw_trace.shape[0])
                 torch.save(raw_trace[:records].clone(), out / f'raw_trace_trial{trial}.pt')
                 trace_report = export_trace(raw_trace, graph, mapping, manifest,
-                    out / f'trace_trial{trial}', member_branches=max(R, KV_HEADS))
+                    out / f'trace_trial{trial}', member_branches=max(R, KV_HEADS),
+                    virtual_time=args.virtual_time)
                 for name in binned_readout:
                     family = trace_report['by_family'][name]
                     assert family['selected_members'] == readout_token_rows, name
@@ -373,29 +401,23 @@ def main():
                         failures.append(dict(request=request, prediction=prediction,
                             max_abs_error=float(difference.max()),
                             rms_error=float(difference.square().mean().sqrt())))
+            repeat_comparison = None
             if previous is not None:
-                assert torch.equal(actual['lengths'], previous['lengths'])
-                assert torch.equal(actual['generated'], previous['generated'])
+                repeat_comparison = compare_outputs(torch, actual, previous)
+                assert repeat_comparison['lengths_equal'] and repeat_comparison['tokens_equal']
+                if args.virtual_time:
+                    assert repeat_comparison['hidden_within_tolerance'], 'Repeated virtual invocation differs'
             previous = actual
             native_comparison = None
             if args.baseline:
                 baseline = torch.load(args.baseline, map_location='cpu', weights_only=True)
-                mask = torch.isfinite(actual['saved'])
-                same_mask = torch.equal(mask, torch.isfinite(baseline['saved']))
-                valid_actual, valid_baseline = actual['saved'][mask], baseline['saved'][mask]
-                native_comparison = dict(
-                    lengths_equal=torch.equal(actual['lengths'], baseline['lengths']),
-                    tokens_equal=torch.equal(actual['generated'], baseline['generated']),
-                    finite_mask_equal=same_mask,
-                    hidden_within_tolerance=same_mask and torch.allclose(
-                        valid_actual, valid_baseline, rtol=5e-3, atol=1e-3),
-                    hidden_exact=same_mask and torch.equal(valid_actual, valid_baseline),
-                    max_hidden_abs_error=float((valid_actual.float() - valid_baseline.float()).abs().max()))
+                native_comparison = compare_outputs(torch, actual, baseline)
             native_passed = native_comparison is None or all(native_comparison[name] for name in (
                 'lengths_equal', 'tokens_equal', 'finite_mask_equal', 'hidden_within_tolerance'))
             result = dict(trial=trial, passed=all(checks) and native_passed,
                 reference_passed=all(checks), reference_mode=args.reference_mode,
-                native_comparison=native_comparison, execution_checks_passed=True,
+                native_comparison=native_comparison, repeat_comparison=repeat_comparison,
+                execution_checks_passed=True,
                 generated_tokens=int(lengths.sum()),
                 invocation_ms=begin.elapsed_time(end), max_hidden_abs_error=max(errors),
                 numerical_tolerance=dict(rtol=5e-3, atol=1e-3),

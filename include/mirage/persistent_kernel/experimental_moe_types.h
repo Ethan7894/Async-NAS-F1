@@ -47,6 +47,21 @@
 #error "Legacy projection-only diagnostics do not describe all-operation bins"
 #endif
 
+#ifndef NAS_SCHED_VIRTUAL_TIME
+#define NAS_SCHED_VIRTUAL_TIME 0
+#endif
+#if NAS_SCHED_VIRTUAL_TIME
+#if !defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) || !NAS_SELECTOR_FIFO || !NAS_BATCH_ALL_OPS || \
+    !defined(MODE_OFFLINE) || defined(MODE_ONLINE_PINNED) || defined(MODE_ONLINE) || \
+    defined(MODE_ONLINE_NOTOKEN) || defined(MODE_ONEPASS) || defined(MODE_MULTI_TURN)
+#error "Virtual scheduling requires offline experimental FIFO all-operation batching"
+#endif
+#if defined(NAS_INVESTIGATE_COMPLETION_BUDGET) || defined(NAS_INVESTIGATE_LOCKSTEP_RESTART)
+#error "Virtual scheduling requires full due-completion drains and independent slot restarts"
+#endif
+#include "experimental_moe_virtual_time.cuh"
+#endif
+
 namespace mirage { namespace runtime {
 #ifndef NAS_MOE_STATE_SLOTS
 #define NAS_MOE_STATE_SLOTS 16
@@ -257,7 +272,7 @@ struct ExperimentalMoeMember {
 };
 
 struct alignas(16) ExperimentalMoeBatch {
-  // Sequence identifies an invocation, while the array index identifies reusable
+  // Sequence identifies a dispatch within this invocation, and the index names reusable
   // storage. A late completion may never refer to a new occupant of that storage.
   uint32_t sequence, live, op_id, expert, count; // expert is the first mask entry.
   uint32_t expert_count; // At most two for early or deadline coalescing.
@@ -399,6 +414,12 @@ struct ExperimentalMoeState {
   bool selection_seen[EXPERIMENTAL_MOE_PENDING_ROWS];
 #endif
   ExperimentalMoeBatch batches[EXPERIMENTAL_MOE_POOL];
+#if NAS_SCHED_VIRTUAL_TIME
+  nas_virtual_time::VirtualClock virtual_clock;
+  nas_virtual_time::FinishStamp finish_stamps[EXPERIMENTAL_MOE_POOL];
+  // Controller scratch for the acquired generation-tagged completions of one turn.
+  unsigned long long due_items[EXPERIMENTAL_MOE_POOL];
+#endif
   // Controller-only scratch. Only this decision's prepared prefix is read.
   PreparedDispatch prepared_dispatches[EXPERIMENTAL_MOE_POOL];
 #ifdef NAS_LATENCY_DIAGNOSTIC

@@ -117,6 +117,20 @@ int main() {
   one_descriptor.descriptors = 1;
   check_case("expired_waits_for_release", one_descriptor, {{us(80), 0, 7}, {us(80), 1, 9}},
       {{W13, 7, {0}, us(100)}, {W13, 9, {1}, us(112)}});
+  Settings late_poll;
+  late_poll.w13_timeout = us(100);
+  late_poll.upstream_duration = us(101);
+  late_poll.first_idle_poll = us(101) + 300;
+  check_case("late_offline_poll", late_poll, {{0, 0, 7}, {0, 1, 7, Upstream}},
+      {{Upstream, 0, {1}, 0}, {W13, 7, {0, 1}, us(101) + 300}});
+
+  late_poll.upstream_duration = us(10);
+  late_poll.first_idle_poll = us(13);
+  check_case("different_finishes", late_poll,
+      {{0, 0, 7}, {0, 1, 7}, {0, 2, 9, Upstream}},
+      {{W13, 7, {0, 1}, 0}, {Upstream, 0, {2}, 0}, {W13, 9, {2}, us(113)}}, 0,
+      {{Select, 0}, {Select, 1}, {Publish, 0}, {Publish, 1},
+       {Retire, 1}, {Retire, 0}, {Select, 2}, {Publish, 2}, {Retire, 2}});
   check_repayment();
   std::cout << "PASS: all virtual traces matched at 0, 20, and 200 us per decision.\n"
             << "PASS: interrupted repayment published at wall 17 us / virtual 10 us.\n";

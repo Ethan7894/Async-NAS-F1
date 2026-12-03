@@ -187,6 +187,36 @@ prove which row owns a DataId.
 
 ## Boundaries and useful review questions
 
+### Offline virtual clock
+
+In the all-ops FIFO path, `NAS_SCHED_VIRTUAL_TIME=1` starts the scheduler's
+clock at zero on bootstrap. The controller freezes it while retiring every due
+descriptor, handling slot controls, selecting eligible bins and publishing
+their worker items. A worker charges the wall duration of its actual batch to
+its virtual start time, then waits for that finish target before publishing
+the completion. During a freeze, waiting workers can read the published cutoff
+without contending for the clock lock. Once per decision, the controller waits
+for the raw timer to pass its entry sample, then checks each live finish stamp.
+It acquires every due worker’s ring publication before retiring those batches
+in finish-time order. Tied finish targets retire in dispatch-sequence order.
+[Runtime](../../include/mirage/persistent_kernel/experimental_moe_runtime.cuh) ·
+[Clock and stamps](../../include/mirage/persistent_kernel/experimental_moe_virtual_time.cuh)
+
+In the live graph trace, events 94 and 95 carry the virtual cutoff and armed
+deadline at decision entry and resume. Events 96 and 97 carry the worker's
+generation timing after the controller acquires the completion. Event 74
+marks the end of worker work before repayment. Event 92 carries the sampled
+wall time of completion-ring release. The worker appends it from local data
+after release, so its trace row can follow retirement in buffer order. For each
+batch, `virtual_time.json` preserves the selected member order, including
+request, slot epoch, token and branch. `target_to_decision_ns` measures how
+late the retiring cutoff observed each target. A worker may finish several
+microseconds later on a subsequent invocation, or the controller may observe
+a deadline later between polls. The live comparison reports the first dispatch
+that changes under these measured timings. [Run instructions](HOW_TO_RUN.md#run-the-offline-virtual-time-graph-on-a-gh200)
+
+### Slot and graph contracts
+
 - **One unfinished batched logical operation per slot.** The compact pending
   representation relies on this. Arbitrary intra-slot parallel batched branches
   would need different ownership state.

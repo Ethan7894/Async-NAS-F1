@@ -1,13 +1,13 @@
 // Two real worker CTAs, one controller, finite rings. Script virtual service
 // times for exact deadline ties; exercise the wall clock separately below.
-#include "virtual_time_gpu_clock.cuh"
+#include "experimental_moe_virtual_time.cuh"
 #include "experimental_moe_fifo.h"
 #include "resident_completion_ring.cuh"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 
-using namespace gpu_replay;
+using namespace mirage::runtime::nas_virtual_time;
 using namespace mirage::runtime;
 namespace {
 constexpr unsigned lanes = 32, workers = 2, capacity = 4;
@@ -285,9 +285,8 @@ __device__ void measured_worker(Live &s, bool partial) {
       saw_second = true;
       signal(s.worker_saw_second);
     }
-    Sample sample = s.clock.read();
-    if (sample.virt >= target) {
-      s.publish = sample;
+    if (s.clock.target_reached(target)) {
+      s.publish = s.clock.read();
       s.ring.writer().push(item(0));
       return;
     }

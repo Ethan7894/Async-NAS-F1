@@ -134,6 +134,74 @@ counts one dispatch per attempt and charges each success for both intervals.
 The timeline starts each turn on wake. Use the aggregate idle-miss counter to
 see polling between turns.
 
+### Replay the integrated virtual-time scheduler
+
+Build the Hopper fixture from the checkout root with the same CUDA compiler
+and dependency headers as the live graph.
+
+```bash
+python3 -B research/nas/tests/run_checks.py --build-virtual-time-scheduler-gpu
+```
+
+Inside a one-GPU GH200 allocation, run the fixture with a timeout.
+
+```bash
+timeout --kill-after=5s 90s research/nas/.build/virtual_time_scheduler_gpu
+```
+
+Two scripted worker CTAs use fixed service durations. The resident controller
+handles its usual bootstrap, completions, slot controls and FIFO selection.
+The executable compares ordered operation, expert, members, worker and virtual
+issue/start/finish times to the CPU oracle at 0, 20 and 200 µs of injected
+decision delay. The graph run below measures the service time of each real
+GPU operator. Its batch composition can change when those durations vary.
+[Integrated CUDA fixture](tests/test_virtual_time_scheduler_gpu.cu) ·
+[CPU oracle](tests/virtual_time_replay.h)
+
+### Run the offline virtual-time graph on a GH200
+
+From the checkout root, point `NAS_PYTHON` at the Mirage environment and put
+the matching CUDA compiler on `PATH`. Supply a preserved `outputs.pt` from
+the seeded two-layer all-ops graph with 32 requests. The job creates the new
+output directory specified by its second argument.
+
+```bash
+export NAS_PYTHON=/path/to/mirage-environment/bin/python
+export NAS_BASELINE_OUTPUTS=/path/to/preserved/all/outputs.pt
+run_dir="$PWD/research/nas/results/virtual-time-$(date -u +%Y%m%dT%H%M%SZ)"
+sbatch research/nas/experiments/all_ops_bins/run_virtual_time.sbatch "$NAS_BASELINE_OUTPUTS" "$run_dir"
+```
+
+The job runs two invocations on the same allocations in each configuration.
+It measures the default wall-time scheduler and the zero-delay virtual-time
+scheduler with tracing disabled. Three further configurations record virtual
+decisions with 0, 20, and 200 µs of injected wall work. All use 16 slots,
+16 workers, 16 descriptors, four-token chunks, and a projection threshold of
+two with a 100 µs timeout. Each case checks generated lengths, token IDs and
+hidden outputs against the preserved file and the independent PyTorch reference.
+[Job script](experiments/all_ops_bins/run_virtual_time.sbatch)
+
+For one instrumented case inside an allocation, run the graph directly.
+
+```bash
+timeout --kill-after=5s 180s "$NAS_PYTHON" -Bu research/nas/experiments/all_ops_bins/demo.py \
+    --mode all --workers 16 --virtual-time --decision-delay-us 20 --trace --wake-stats \
+    --trace-capacity 500000 --baseline "$NAS_BASELINE_OUTPUTS" --output "$run_dir/standalone"
+```
+
+`report.json` gives the CUDA-event wall time around each invocation and
+the numerical checks. In a traced virtual run, `trace_trial*/virtual_time.json`
+also records each pause, armed bin deadline, retirement and ordered batch.
+The scheduler wall interval runs from bootstrap to the final resume, so it
+equals virtual elapsed time plus time frozen. `trace.perfetto.json` uses
+GPU wall time throughout. The job's `comparison.json` shows the first change
+in batch membership, operation, expert or worker and the first differing
+virtual issue, start or finish timestamp for each trial against the matching
+zero-delay trial. A null difference means that the complete traces agreed
+on the corresponding fields. The second invocation at each delay also
+reports its first dispatch and timestamp differences from the first one,
+alongside exact token and hidden comparisons. [Comparison code](experiments/all_ops_bins/virtual_time.py)
+
 ### Reproduce the GPU completion race
 
 Build the CPU reference and CUDA replay on the login node. On DeltaAI the

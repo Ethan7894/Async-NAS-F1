@@ -29,19 +29,25 @@ def main():
                        help='build the real scheduler wall-time boundary test for Hopper')
     group.add_argument('--build-wall-time-gpu-capped', action='store_true',
                        help='build the same Hopper test with a two-completion diagnostic drain limit')
+    group.add_argument('--build-virtual-time-scheduler-gpu', action='store_true',
+                       help='build the integrated offline GPU scheduler replay and CPU oracle')
     args = parser.parse_args()
     output = SESSION / '.build'
     output.mkdir(exist_ok=True)
-    if args.build_wall_time_gpu or args.build_wall_time_gpu_capped:
+    if args.build_wall_time_gpu or args.build_wall_time_gpu_capped or args.build_virtual_time_scheduler_gpu:
         includes = [ROOT / 'include', ROOT / 'include/mirage/persistent_kernel',
                     ROOT / 'deps/cutlass/include', ROOT / 'deps/cutlass/tools/util/include',
                     ROOT / 'deps/json/include', ROOT / 'demo/context_io']
         limit = ['-DNAS_INVESTIGATE_COMPLETION_BUDGET=2'] if args.build_wall_time_gpu_capped else []
         binary = 'wall_time_gpu_capped' if args.build_wall_time_gpu_capped else 'wall_time_gpu'
+        source = 'test_wall_time_gpu.cu'
+        if args.build_virtual_time_scheduler_gpu:
+            binary = 'virtual_time_scheduler_gpu'
+            source = 'test_virtual_time_scheduler_gpu.cu'
         subprocess.run([os.environ.get('NVCC', 'nvcc'), '-std=c++20', '-O2',
                         '-arch=sm_90a', '--expt-relaxed-constexpr', *limit,
                         *(f'-I{path}' for path in includes),
-                        str(SESSION / 'tests/test_wall_time_gpu.cu'), '-lcuda',
+                        str(SESSION / 'tests' / source), '-lcuda',
                         '-o', str(output / binary)], check=True)
         return
     common = ['-I' + str(ROOT / 'include/mirage/persistent_kernel'),

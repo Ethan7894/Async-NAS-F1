@@ -33,10 +33,13 @@ def verify(path, workers, capacity, min_batches):
     phase_one_indices = []
     pool_events = []
     reservations, publications = [], []
+    virtual_time = False
     with path.open(newline='') as stream:
         for index, row in enumerate(csv.DictReader(stream)):
             assert row['published'] == '1', ('incomplete trace record', index)
             kind = int(row['kind'])
+            if kind == 94:
+                virtual_time = True
             if kind in (READY, RETIRE):
                 phase_one_indices.append(index)
             if kind == READY:
@@ -59,7 +62,13 @@ def verify(path, workers, capacity, min_batches):
     for seq, events in markers.items():
         assert events.keys() == {POLICY, RESERVE, ENQUEUE, WORKER_DONE, RETIRE}, ('missing lifecycle', seq)
         policy, reserve, enqueue, done, retire = [events[k] for k in (POLICY, RESERVE, ENQUEUE, WORKER_DONE, RETIRE)]
-        assert policy.index < reserve.index < enqueue.index < done.index < retire.index, ('lifecycle order', seq)
+        assert policy.index < reserve.index < enqueue.index < retire.index, ('controller lifecycle order', seq)
+        if virtual_time:
+            # The worker emits 92 from a local copy after release. The controller
+            # can already be retiring the descriptor when 92 claims its trace row.
+            assert enqueue.time <= done.time <= retire.time, ('completion release wall time', seq)
+        else:
+            assert enqueue.index < done.index < retire.index, ('completion publication order', seq)
         assert len({m.op for m in events.values()}) == 1, ('operation changed', seq)
         assert 0 <= policy.worker < workers and policy.worker == reserve.worker == enqueue.worker == done.worker
         indices = member_indices[seq]

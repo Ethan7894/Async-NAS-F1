@@ -24,6 +24,16 @@ __device__ __forceinline__ unsigned long long experimental_moe_now() {
   return now;
 }
 
+// Trace timestamps share the GPU wall clock even when the policy uses virtual time.
+__device__ __forceinline__ unsigned long long experimental_moe_decision_wall(
+    ResidentRuntimeConfig const &config, unsigned long long decision_now) {
+#if NAS_SCHED_VIRTUAL_TIME
+  return config.experimental_moe->virtual_clock.pause_wall;
+#else
+  return decision_now;
+#endif
+}
+
 // A published queue word makes mutable descriptors and outputs visible. Keep
 // both the GPU acquire and a compiler memory barrier in this experimental path;
 // the existing baseline queue helpers remain unchanged.
@@ -304,7 +314,8 @@ __device__ __forceinline__ void experimental_moe_ready(
 #endif
       occupancy.ready(op.kind);
       // All members share logical readiness. Physical completion order is free.
-      ETRACE_AT(decision_now, 70, epoch, task, data, -1, (op_id << 16) | expert);
+      ETRACE_AT(experimental_moe_decision_wall(config, decision_now), 70,
+                epoch, task, data, -1, (op_id << 16) | expert);
 #ifdef NAS_MOE_BRANCH_TRACE
       uint64_t trace_member = experimental_moe_branch_trace_extra(
           token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch, members, op_id, expert);
@@ -453,6 +464,11 @@ __device__ __forceinline__ int experimental_moe_prepare_batch(
   auto &batch = state.batches[free_batch];
   require_request_slot_invariant(state.next_sequence != UINT32_MAX);
   batch.sequence = ++state.next_sequence;
+#if NAS_SCHED_VIRTUAL_TIME
+  // This generation starts with an unknown finish. The worker first sees it
+  // after the phase-3 queue release.
+  state.finish_stamps[free_batch].reset(decision_now, worker);
+#endif
   batch.op_id = selected.op_id;
   batch.expert = selected.expert;
   batch.count = selected.count;
@@ -514,9 +530,9 @@ __device__ __forceinline__ int experimental_moe_prepare_batch(
   batch.live = 1u;
   state.in_flight++;
   // Kind 77 is a decision snapshot, not a DataId event: data=group_count,
-  // task=op_id, epoch=sequence. Its timestamp is the exact eligibility clock.
-  ETRACE_AT(decision_now, 77, batch.sequence, batch.op_id, selected.group_count,
-            worker, batch.expert);
+  // task=op_id, epoch=sequence. Its timestamp is the wall time of the decision.
+  ETRACE_AT(experimental_moe_decision_wall(config, decision_now), 77,
+            batch.sequence, batch.op_id, selected.group_count, worker, batch.expert);
   ETRACE(71, batch.sequence, batch.op_id, DATA_INVALID_ID, worker,
          (selected.reason << 16) | batch.count);
 #ifdef NAS_SELECTOR_BREAKDOWN
@@ -631,6 +647,9 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
       auto &batch = experimental_moe_batch(config, item);
       auto const &op = config.experimental_moe->operators[batch.op_id];
       bool attention = op.kind == EXPERIMENTAL_BATCH_ATTENTION;
+#if NAS_SCHED_VIRTUAL_TIME
+      nas_virtual_time::Sample service_start;
+#endif
       if (threadIdx.x == 0) {
         ETRACE(73, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
         for (uint32_t m = 0; m < batch.count; ++m) {
@@ -647,6 +666,11 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
           validate_request_slot_iteration(config, member.data_id, member.epoch);
           if (!attention) experimental_moe_trace_execution(config, batch, m, worker, true);
         }
+#if NAS_SCHED_VIRTUAL_TIME
+        // The following barrier holds all lanes until the leader samples the
+        // clock. The measured interval includes execution through the final CTA barrier.
+        service_start = config.experimental_moe->virtual_clock.read();
+#endif
       }
       __syncthreads();
 #ifdef NAS_COMPARE_TASK_TIMING
@@ -762,6 +786,10 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
       }
       __syncthreads();
       if (threadIdx.x == 0) {
+#if NAS_SCHED_VIRTUAL_TIME
+        auto &stamp = config.experimental_moe->finish_stamps[experimental_moe_batch_index(item)];
+        stamp.finish_measured(service_start);
+#endif
 #ifdef NAS_LATENCY_DIAGNOSTIC
         auto probe_end = nas_probe::clock();
         unsigned int prefill_rows = 0;
@@ -784,14 +812,32 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
         }
         experimental_moe_delay_branch(config, batch, worker);
         ETRACE(74, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
+#if NAS_SCHED_VIRTUAL_TIME
+        auto &clock = config.experimental_moe->virtual_clock;
+        auto target = stamp.target;
+        while (!clock.target_reached(target)) __nanosleep(64);
+#endif
+        // Completion publication releases the worker's last access to this
+        // generation; its slot in the descriptor pool may then be reused.
+#if NAS_SCHED_VIRTUAL_TIME && defined(MIRAGE_END_TRACE)
+#ifdef NAS_MOE_BRANCH_TRACE
+        uint32_t op_id = batch.op_id;
+#endif
+        auto ring = resident_completion_ring(config, 0);
+        auto ticket = ring.reserve_and_write(item);
+        auto publication = experimental_moe_publish_stamped_completion(ring, ticket, clock, stamp);
+#ifdef NAS_MOE_BRANCH_TRACE
+        ETRACE_AT(publication.wall, 92, get_task_iteration_num(item), op_id, DATA_INVALID_ID,
+                  worker, experimental_moe_batch_index(item));
+#endif
+#else
 #if NAS_BATCH_ALL_OPS && defined(NAS_MOE_BRANCH_TRACE)
         ETRACE(92, batch.sequence, batch.op_id, DATA_INVALID_ID, worker,
                experimental_moe_batch_index(item));
 #endif
-        // This is the worker's final descriptor access. Publication includes the
-        // captured sequence; the controller fans out captured per-member epochs.
         publish_completion_item(config, 0, static_cast<uint32_t>(item),
                                 static_cast<uint32_t>(item >> 32));
+#endif
       }
     } else {
       if (task.task_type == TASK_TERMINATE) return;
@@ -832,6 +878,74 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
 #include "lockstep_restart.cuh"
 #endif
 
+#if NAS_SCHED_VIRTUAL_TIME
+// The finish stamp says which batches are due. The acquired ring item hands
+// off their outputs. Workers can publish while the clock is frozen here.
+__device__ __forceinline__ uint32_t experimental_moe_collect_due(
+    ResidentRuntimeConfig const &config, nas_virtual_time::Sample cutoff,
+    unsigned long long &completion_cursor) {
+  auto &state = *config.experimental_moe;
+  nas_virtual_time::close_wall_boundary(cutoff);  // Once for the whole scan.
+  uint32_t due_count = 0;
+  for (uint32_t index = 0; index < EXPERIMENTAL_MOE_POOL; ++index) {
+    if (!state.batches[index].live) continue;
+    auto finish = state.finish_stamps[index].read();
+    if (finish != nas_virtual_time::unknown && finish <= cutoff.virt) ++due_count;
+  }
+
+  for (uint32_t received = 0; received < due_count; ++received) {
+    while (completion_cursor >= experimental_moe_acquire(
+               config.completion_queue_last_ready_data_id)) {
+#ifdef NAS_VIRTUAL_TIME_WAIT_FOR_PUBLICATION
+      NAS_VIRTUAL_TIME_WAIT_FOR_PUBLICATION();  // Fixture can release a held writer.
+#endif
+      __nanosleep(64);
+    }
+    CompletionItem item = ld_relaxed_gpu_u64(&config.completion_queues[0]
+        [completion_cursor++ % config.per_completion_queue_len]);
+    uint32_t index = experimental_moe_batch_index(item);
+    uint32_t sequence = get_completion_iteration_num(item);
+    require_request_slot_invariant(experimental_moe_item(item) && index < EXPERIMENTAL_MOE_POOL);
+    auto const &batch = state.batches[index];
+    auto finish = state.finish_stamps[index].target;
+    require_request_slot_invariant(batch.live && batch.sequence == sequence && finish <= cutoff.virt);
+
+    // Read the ring in publication order, retire in (finish, sequence) order.
+    // The list is bounded by the descriptor pool (16 in the offline run).
+    uint32_t pos = received;
+    while (pos > 0) {
+      auto previous = state.due_items[pos - 1];
+      require_request_slot_invariant(previous != item);
+      auto previous_finish = state.finish_stamps[experimental_moe_batch_index(previous)].target;
+      if (previous_finish < finish ||
+          (previous_finish == finish && get_completion_iteration_num(previous) < sequence)) {
+        break;
+      }
+      state.due_items[pos] = previous;
+      --pos;
+    }
+    state.due_items[pos] = item;
+  }
+  return due_count;
+}
+
+__device__ __forceinline__ void experimental_moe_inject_decision_delay() {
+#ifdef NAS_SCHED_DECISION_DELAY_NS
+  auto delay = static_cast<unsigned long long>(NAS_SCHED_DECISION_DELAY_NS);
+  if (delay > 0) {
+    auto start = experimental_moe_now();
+    while (experimental_moe_now() - start < delay) __nanosleep(64);
+  }
+#endif
+}
+
+__device__ __forceinline__ void experimental_moe_resume_decision(
+    ExperimentalMoeState &state, unsigned long long decision, unsigned long long next_deadline) {
+  auto end = state.virtual_clock.resume();
+  ETRACE_AT(end.wall, 95, decision, end.virt, next_deadline, -1, 0);
+}
+#endif
+
 #if NAS_SELECTOR_FIFO
 enum class SchedulerWake { idle, completion, control, deadline, host };
 
@@ -853,7 +967,11 @@ __device__ __forceinline__ SchedulerWake experimental_moe_wake_reason(
 #if defined(MODE_ONLINE_PINNED)
   need_clock |= online && online->retry_armed();
 #endif
+#if NAS_SCHED_VIRTUAL_TIME
+  auto now = need_clock ? config.experimental_moe->virtual_clock.read().virt : 0ULL;
+#else
   auto now = need_clock ? experimental_moe_now() : 0ULL;
+#endif
   if (next_bin_deadline != EXPERIMENTAL_MOE_NO_DEADLINE && now >= next_bin_deadline)
     return SchedulerWake::deadline;
 #if defined(MODE_ONLINE_PINNED)
@@ -874,6 +992,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
   unsigned long long completion_cursor = 0u, event_cursor = 0u;
   unsigned long long next_bin_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
   int next_worker = 0;
+#if NAS_SCHED_VIRTUAL_TIME
+  unsigned long long decision = 0;
+#endif
 #ifdef NAS_MOE_WAKE_STATS_ADDRESS
   NasSchedulerWakeStats wake_stats;
 #endif
@@ -913,11 +1034,22 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
     ++wake_stats.decisions;
 #endif
 #endif
+    // Phase 1. Freeze once, then account for every completion due on or before
+    // this cutoff, including a worker still publishing at a bin's deadline.
+#if NAS_SCHED_VIRTUAL_TIME
+    auto &clock = config.experimental_moe->virtual_clock;
+    auto cutoff = (++decision == 1) ? clock.bootstrap() : clock.pause();
+    auto const decision_now = cutoff.virt;
+    ETRACE_AT(cutoff.wall, 94, decision, cutoff.virt, next_bin_deadline,
+              static_cast<int>(wake), 0);
+#endif
     NAS_SCHED_TRACE_LOOP();
     bool progress = false;
-    // Phase 1. Only the published prefix at entry belongs to this turn.
-    // A worker can publish another completion while we drain that prefix.
     NAS_SCHED_TRACE_BEGIN(poll_completion);
+#if NAS_SCHED_VIRTUAL_TIME
+    auto completion_count = experimental_moe_collect_due(config, cutoff, completion_cursor);
+#else
+    // Wall-time mode drains the ring prefix published at entry.
     auto completion_end = experimental_moe_acquire(&config.completion_queue_last_ready_data_id[0]);
     auto const decision_now = experimental_moe_now();
 #ifdef NAS_INVESTIGATE_COMPLETION_BUDGET
@@ -926,12 +1058,18 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
     if (completion_end - completion_cursor > NAS_INVESTIGATE_COMPLETION_BUDGET)
       completion_end = completion_cursor + NAS_INVESTIGATE_COMPLETION_BUDGET;
 #endif
+    auto completion_count = completion_end - completion_cursor;
+#endif
     NAS_SCHED_TRACE_END(poll_completion, NAS_SCHED_POLL_COMPLETION,
-                        completion_cursor < completion_end, DATA_INVALID_ID, 0, 0);
-    while (completion_cursor < completion_end) {
+                        completion_count != 0, DATA_INVALID_ID, 0, 0);
+    for (unsigned long long i = 0; i < completion_count; ++i) {
       NAS_SCHED_TRACE_BEGIN(handle_completion);
+#if NAS_SCHED_VIRTUAL_TIME
+      CompletionItem item = config.experimental_moe->due_items[i];
+#else
       CompletionItem item = ld_relaxed_gpu_u64(&config.completion_queues[0]
           [completion_cursor++ % config.per_completion_queue_len]);
+#endif
       bool batch_completion = experimental_moe_item(item);
 #ifdef NAS_LATENCY_DIAGNOSTIC
       auto *probe_record = nas_probe::completion(batch_completion,
@@ -942,6 +1080,12 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
         auto &batch = experimental_moe_batch(config, item);
         auto &state = *config.experimental_moe;
         auto const &op = state.operators[batch.op_id];
+#if NAS_SCHED_VIRTUAL_TIME && defined(MIRAGE_END_TRACE)
+        // The ring acquire covers the worker's timing record as well as its output.
+        auto const &stamp = state.finish_stamps[experimental_moe_batch_index(item)];
+        ETRACE(96, batch.sequence, stamp.issue, stamp.start, stamp.worker, stamp.target);
+        ETRACE(97, batch.sequence, stamp.service, stamp.publication, stamp.worker, decision_now);
+#endif
         for (uint32_t m = 0; m < batch.count; ++m) {
           auto const &member = batch.members[m];
           require_request_slot_invariant(member.slot < EXPERIMENTAL_MOE_STATE_SLOTS);
@@ -1064,6 +1208,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
           require_request_slot_invariant(
               config.experimental_moe->pending[slot].pending_mask == 0u);
         }
+#if NAS_SCHED_VIRTUAL_TIME
+        experimental_moe_inject_decision_delay();
+#endif
         for (int worker = 0; worker < config.num_workers; worker++)
           enqueue_worker_item(config, worker, &worker_positions[worker], 0u);
         NAS_SCHED_TRACE_END(handle_control, NAS_SCHED_HANDLE_CONTROL, 1, event, 0, 0);
@@ -1074,6 +1221,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
         NAS_SCHED_TRACE_FINISH();
 #ifdef NAS_LATENCY_PROBE
         nas_probe::finish();
+#endif
+#if NAS_SCHED_VIRTUAL_TIME
+        experimental_moe_resume_decision(*config.experimental_moe, decision, next_bin_deadline);
 #endif
         return;
       }
@@ -1131,12 +1281,18 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
     }
 
     // Phase 3. Publish in selection order. A worker may receive several items.
+#if NAS_SCHED_VIRTUAL_TIME
+    experimental_moe_inject_decision_delay();
+#endif
     for (uint32_t i = 0; i < prepared_count; ++i) {
       auto const &entry = state.prepared_dispatches[i];
       NAS_SCHED_TRACE_BEGIN(publication);
       experimental_moe_publish_batch(config, entry, worker_positions);
       NAS_SCHED_PUBLISH_END(publication, entry, state);
     }
+#if NAS_SCHED_VIRTUAL_TIME
+    experimental_moe_resume_decision(state, decision, next_bin_deadline);
+#endif
 #ifdef NAS_MOE_WAKE_STATS_ADDRESS
     wake_stats.published += prepared_count;
 #endif

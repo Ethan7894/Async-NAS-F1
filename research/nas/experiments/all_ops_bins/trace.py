@@ -160,17 +160,19 @@ def validate_records(records, graph, mapping, manifest, member_branches=4):
     assert len(per_logical) == len(logical)
     return dict(members=members, logical=logical, ordinary=ordinary, starts=starts,
                 ends=ends, descriptors=decisions, descriptor_pool_reuses=len(decisions) - len(last_retirement),
-                descriptor_for_member=descriptor_for_member, operators=operators, by_data=by_data)
+                descriptor_for_member=descriptor_for_member, per_descriptor=per_descriptor,
+                operators=operators, by_data=by_data)
 
 
-def export_trace(buffer, graph, mapping, manifest, directory, *, member_branches=4):
+def export_trace(buffer, graph, mapping, manifest, directory, *, member_branches=4, virtual_time=False):
     host = buffer.cpu()
     count, overflow = int(host[0, 0]), int(host[0, 1])
     assert 0 < count < host.shape[0] and overflow == 0, 'Empty or overflowing trace'
-    return export_records(host[1:count + 1].tolist(), graph, mapping, manifest, directory, member_branches)
+    return export_records(host[1:count + 1].tolist(), graph, mapping, manifest,
+                          directory, member_branches, virtual_time=virtual_time)
 
 
-def export_records(records, graph, mapping, manifest, directory, member_branches):
+def export_records(records, graph, mapping, manifest, directory, member_branches, *, virtual_time=False):
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
     with (out / 'trace.csv').open('w') as stream:
@@ -293,6 +295,14 @@ def export_records(records, graph, mapping, manifest, directory, member_branches
         attention_execution='One worker CTA executes one native call per selected chunk/KV head in descriptor order',
         member_timing='87 to 82 brackets each attention head call and the containing worker execution for other members. Event 93 marks an actual argmax reduction.',
         queue_timing='76 and 92 are emitted immediately before the queue release operations')
+    if virtual_time:
+        from virtual_time import virtual_timeline
+        timeline = virtual_timeline(records, details, member_branches)
+        (out / 'virtual_time.json').write_text(json.dumps(timeline, indent=2) + '\n')
+        report['virtual_time'] = timeline['summary']
+        report['queue_timing'] = ('76 precedes worker-queue release. 74 marks worker work before the virtual '
+                                  'wait. 92 records the completion-ring release wall sample after publication. '
+                                  '97 carries its virtual sample to the controller.')
     (out / 'trace.perfetto.json').write_text(json.dumps(dict(traceEvents=events)))
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
