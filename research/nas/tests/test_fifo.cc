@@ -24,6 +24,7 @@ struct Fixture {
   ExperimentalBatchOperator operators[OPS] = {};
   ExperimentalMoeFifo fifo = {};
   ExperimentalMoeSelection selected;
+  unsigned long long next_bin_deadline = 0;
 };
 
 uint32_t active_key(ExperimentalMoeFifo const &fifo, uint32_t i) {
@@ -73,7 +74,8 @@ void act(Fixture &f, Action a) {
     assert(experimental_moe_fifo_append(f.fifo,a.key,a.member,a.time,
         f.operators[a.key/128].threshold,f.operators[a.key/128].timeout_ns));
   } else if (a.kind == SELECT) {
-    f.selected = experimental_moe_select_fifo(f.pending,f.operators,f.fifo,a.time);
+    f.selected = experimental_moe_select_fifo(f.pending, f.operators, f.fifo, a.time,
+                                               ~0u, nullptr, &f.next_bin_deadline);
   } else if (a.kind == COMMIT) {
     assert(experimental_moe_fifo_commit(f.fifo,f.pending,f.selected));
     for (uint32_t j=0; j<f.selected.count; ++j) {
@@ -183,20 +185,27 @@ int main() {
       for (uint32_t member : members(f.selected)) { assert(q.front()==member); q.pop_front(); }
       if (q.empty()) queues.erase(key);
     }
+    auto previous_deadline = f.next_bin_deadline;
     act(f,a); actions.push_back(a);
     if (a.kind==SELECT) {
       uint64_t best_time=UINT64_MAX; uint32_t best_key=UINT32_MAX;
+      unsigned long long earliest_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
       for (auto const &[key,q] : queues) {
         auto const &op=f.operators[key/128];
         uint64_t age=f.pending[q.front()/(P*R)].ready_ns;
-        if (!op.present || !op.enabled ||
-            (q.size()<op.threshold && a.time-age<op.timeout_ns)) continue;
+        if (!op.present || !op.enabled) continue;
+        earliest_deadline = std::min(earliest_deadline, age + op.timeout_ns);
+        if (q.size()<op.threshold && a.time-age<op.timeout_ns) continue;
         if (std::make_pair(age,key)<std::make_pair(best_time,best_key)) {
           best_time=age; best_key=key;
         }
       }
-      if (best_key==UINT32_MAX) { assert(f.selected.op_id==-1); ++empty; }
+      if (best_key==UINT32_MAX) {
+        assert(f.selected.op_id == -1 && f.next_bin_deadline == earliest_deadline);
+        ++empty;
+      }
       else {
+        assert(f.next_bin_deadline == previous_deadline);
         auto const &q=queues.at(best_key);
         assert(uint32_t(f.selected.op_id)*128+f.selected.expert==best_key);
         assert(f.selected.group_count==q.size());
@@ -221,9 +230,40 @@ int main() {
     for (uint32_t t=0; t<rows; ++t)
       step({APPEND,(slot*P+t)*R,op*128,now});
   };
-  step({SELECT,0,0,now}); // Empty and before/exactly at the deadline.
+  step({SELECT,0,0,now});
+  assert(f.next_bin_deadline == EXPERIMENTAL_MOE_NO_DEADLINE);
   step({APPEND,0,7,now});
+  step({APPEND,P*R,128+7,now+1});
+  // The younger head belongs to the operation with the shorter timeout.
+  auto short_deadline = now + 1 + f.operators[1].timeout_ns;
+  auto long_deadline = now + f.operators[0].timeout_ns;
+  step({SELECT,0,0,short_deadline-1});
+  assert(f.selected.op_id == -1 && f.next_bin_deadline == short_deadline);
+#if !NAS_FIFO_SKIP_STATIC_CHECKS || defined(NAS_INVESTIGATE_ALL_ROWS)
+  // A due bin excluded by the selector's operation filters cannot wake it.
+  auto filtered = std::make_unique<Fixture>(f);
+  auto check_filtered = [&](uint32_t mask, unsigned long long expected) {
+    unsigned long long deadline = 0;
+    auto selected = experimental_moe_select_fifo(filtered->pending, filtered->operators,
+        filtered->fifo, short_deadline, mask, nullptr, &deadline);
+    assert(selected.op_id == -1 && deadline == expected);
+  };
+#ifdef NAS_INVESTIGATE_ALL_ROWS
+  check_filtered(1u, long_deadline);
+  check_filtered(0u, EXPERIMENTAL_MOE_NO_DEADLINE);
+#endif
+#if !NAS_FIFO_SKIP_STATIC_CHECKS
+  filtered->operators[1].enabled = 0;
+  check_filtered(~0u, long_deadline);
+  filtered->operators[0].present = 0;
+  check_filtered(~0u, EXPERIMENTAL_MOE_NO_DEADLINE);
+#endif
+#endif
+  step({SELECT,0,0,short_deadline});
+  assert(f.selected.op_id == 1 && f.selected.reason == 2);
+  step({COMMIT,0,0,0});
   step({SELECT,0,0,now+999}); assert(f.selected.op_id==-1);
+  assert(f.next_bin_deadline == long_deadline);
   step({SELECT,0,0,now+1000}); assert(f.selected.reason==2);
   step({COMMIT,0,0,0}); check();
 
@@ -245,6 +285,7 @@ int main() {
     for (uint32_t s=0; s<3; ++s) append_dense(s,2,4);
     append_dense(3,2,1);
     append_dense(4,2,1);
+    ++now; // The remaining two members will have this younger head timestamp.
     append_dense(5,2,4);
     step({SELECT,0,0,now});
     assert(f.selected.op_id==2 && f.selected.expert==0 &&
@@ -254,7 +295,10 @@ int main() {
     step({COMMIT,0,0,0}); check();
     assert(f.pending[5].pending_mask==((1u<<(2*R))|(1u<<(3*R))));
     step({SELECT,0,0,now}); assert(f.selected.op_id==-1); // Two < threshold 3.
-    step({SELECT,0,0,now+1000});
+    auto remaining_deadline = now + f.operators[2].timeout_ns;
+    assert(f.next_bin_deadline == remaining_deadline);
+    step({SELECT,0,0,remaining_deadline-1}); assert(f.selected.op_id == -1);
+    step({SELECT,0,0,remaining_deadline});
     assert(f.selected.count==2 && f.selected.reason==2 &&
            f.selected.tokens[0]==2 && f.selected.tokens[1]==3);
     step({COMMIT,0,0,0}); check();

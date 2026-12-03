@@ -101,12 +101,24 @@ srun --account=bgpd-dtai-gh --partition=ghx4-interactive --gres=gpu:1 \
   --time=00:05:00 --ntasks=1 timeout 60 research/nas/.build/wall_time_gpu
 ```
 
-The controller samples GPU wall time once per decision. It drains completions
-through the published tail, admits roots, then reserves every eligible batch
-that fits in the descriptor pool before publishing the first one. Online host
-polling runs once per turn, including when all slots are idle. For a capped
+The fixture includes a lone deadline, an expired bin behind a full pool, and
+a control arriving after an idle stretch. To exercise a partially consumed
+completion prefix, build with `--build-wall-time-gpu-capped` and run
+`research/nas/.build/wall_time_gpu_capped` in the same kind of allocation.
+
+The FIFO controller waits for a published completion or control, an armed bin
+deadline, or online work it can service. Each decision samples GPU wall time,
+drains completions through its entry snapshot, admits roots, then reserves
+every eligible batch that fits before publishing the first one. For a capped
 diagnostic comparison, `measurement/measure.py --completion-budget 16` limits
 the prefix to 16 completions. The default processes the entire published prefix.
+
+For a diagnostic graph run, add `--wake-stats` to
+`research/nas/experiments/all_ops_bins/demo.py`. Each trial in `report.json`
+includes idle misses, full decisions, the first wake reason for each decision,
+FIFO selector calls and published batches. An idle miss performs zero FIFO
+scans. A full pool ends preparation before a scan. Omit both `--wake-stats`
+and `--trace` for timing.
 
 To inspect a traced graph run, pass its output directory to the checker.
 It uses record order to verify that every batch was reserved before the first
@@ -119,6 +131,8 @@ python3 -B research/nas/tests/verify_wall_time_trace.py "$NAS_RUN"
 The optional scheduler timeline uses schema 2. Kind 6 times one preparation
 attempt and kind 8 times one publication. The aggregate diagnostic still
 counts one dispatch per attempt and charges each success for both intervals.
+The timeline starts each turn on wake. Use the aggregate idle-miss counter to
+see polling between turns.
 
 ### Reproduce the GPU completion race
 

@@ -1,4 +1,23 @@
 #pragma once
+// Optional aggregate diagnostics. One controller accumulates these counts and
+// writes the eight words once, after the final decision. Idle polls add no
+// timeline records.
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+static_assert(NAS_SELECTOR_FIFO, "Wake counters measure the FIFO scheduler");
+struct NasSchedulerWakeStats {
+  unsigned long long probes[5]{}; // Idle miss, completion, control, deadline, host.
+  unsigned long long decisions = 0, fifo_scans = 0, published = 0;
+
+  __device__ void finish() const {
+    auto *out = (unsigned long long *)(NAS_MOE_WAKE_STATS_ADDRESS);
+    for (int i = 0; i < 5; ++i) out[i] = probes[i];
+    out[5] = decisions;
+    out[6] = fifo_scans;
+    out[7] = published;
+  }
+};
+#endif
+
 // Optional, single-writer scheduler timeline. Only the controller's thread 0
 // writes this buffer; the host reads it after the entire invocation completes.
 // No per-record atomic, fence, or cross-worker synchronization is needed.

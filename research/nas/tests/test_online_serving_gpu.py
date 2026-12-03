@@ -181,9 +181,10 @@ class Session:
         self.host_row = torch.empty(64, dtype=torch.int64, pin_memory=True)
         self.done, self.error, self.outputs = threading.Event(), None, []
 
-    def start(self):
+    def start(self, *, background_drain=True):
         self.runtime.reset()
-        self.runtime.start()
+        if background_drain:
+            self.runtime.start()
         # The native launcher appends a wait for worker/scheduler completion to
         # this stream. Keep the ordinary default stream free for host utilities.
         self.pk(default_stream=self.launch)
@@ -325,13 +326,31 @@ def cases(torch, pk, transition, args, report):
     # Busy shutdown does not implicitly acknowledge somebody else's output.
     # Keep reading/releasing while the close thread flushes accepted submissions.
     busy = Session(torch, pk, runtime, args.case_timeout)
-    busy.start()
+    busy.start(background_drain=False)
     requests = [(20000 + i, [6]) for i in range(SLOTS + 6)]
     for rid, prompt in requests[:SLOTS]:
         runtime.submit(rid, tensor(prompt))
+    # All SLOTS one-token prompts finish at step 1. Hold the two completion
+    # cells full until even the last row has reached EOS, with no work left
+    # for a GPU worker. Flush only the input queue during this interval.
+    comp_ready = pk.meta_tensors["pinned_comp_ready"]
+    deadline = time.monotonic() + args.case_timeout
+    while not (all(runtime.get_current_step_at_row(slot) == 1 for slot in range(SLOTS))
+               and all(pk.load_i32_acquire(comp_ready.data_ptr(), cell) == 1
+                       for cell in range(pk.pinned_ring_capacity))):
+        runtime.flush_waiting()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Waiting for every slot to finish behind a full completion ring")
+        time.sleep(0.001)
+    time.sleep(0.03)
+    # Draining ring cells must wake publication for the remaining SLOTS-2
+    # results. Keep every output row host-owned throughout.
     for rid, prompt in requests[:SLOTS]:
         busy.result(rid, prompt, transition, release=False)
-    busy.outputs.clear()  # Re-read exactly once below after initiating close.
+    assert len({result["row"] for result in busy.outputs}) == SLOTS
+    passed("completion_ring_space_wakes_publication_before_row_ack",
+           held_rows=SLOTS, ring_capacity=pk.pinned_ring_capacity)
+    runtime.start()
     for rid, prompt in requests[SLOTS:]:
         runtime.submit(rid, tensor(prompt))
     assert runtime.waiting_count > 0
@@ -358,11 +377,28 @@ def cases(torch, pk, transition, args, report):
             errors.append(error)
     closer = threading.Thread(target=close, daemon=True)
     closer.start()
-    consume_ready(busy, requests)
+    # Reuse a single row so the last accepted request is still at the ring
+    # head when shutdown becomes visible. Every other row remains host-owned.
+    held_rid = requests[0][0]
+    for rid, prompt in requests[SLOTS:-1]:
+        assert runtime.release_request(held_rid)
+        busy.result(rid, prompt, transition, release=False)
+        held_rid = rid
     closer.join(args.case_timeout)
     assert not closer.is_alive() and not errors, errors
+    last_rid, prompt = requests[-1]
+    assert pk.load_i32_acquire(flag.data_ptr(), 0) == 1
+    assert not busy.done.wait(0.03) and runtime.find_row_for_rid(last_rid) == -1
+    assert runtime.release_request(held_rid)
+    busy.result(last_rid, prompt, transition, release=False)
     busy.finish()
-    passed("busy_shutdown_drains_accepted_requests", count=len(requests))
+    held_outputs = busy.outputs[1:SLOTS] + [busy.outputs[-1]]
+    assert len({result["row"] for result in held_outputs}) == SLOTS
+    for result in held_outputs:
+        assert runtime.find_row_for_rid(result["rid"]) == result["row"]
+        assert runtime.release_request(result["rid"])
+    passed("busy_shutdown_drains_accepted_requests", count=len(requests),
+           final_rows_still_host_owned=len(held_outputs))
     report["busy_outputs"] = busy.outputs
 
 

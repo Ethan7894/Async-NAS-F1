@@ -364,7 +364,7 @@ __device__ __forceinline__ void experimental_moe_complete_logical(
 
 __device__ __forceinline__ int experimental_moe_prepare_batch(
     ResidentRuntimeConfig const &config, unsigned long long decision_now,
-    int worker, NasMoeOccupancy &occupancy
+    int worker, NasMoeOccupancy &occupancy, unsigned long long &next_bin_deadline
 #ifdef NAS_INVESTIGATE_ALL_ROWS
     , uint32_t &open_ops, uint32_t cohort_epoch
 #endif
@@ -384,6 +384,8 @@ __device__ __forceinline__ int experimental_moe_prepare_batch(
   auto lookup_end = nas_probe::clock();
 #endif
   if (free_batch < 0) {
+    // Outstanding descriptors can only be freed by a later completion.
+    next_bin_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
 #ifdef NAS_SLOT_POOL_STATS_ADDRESS
     dense_prompt_probe::attempt(dense_prompt_probe::NO_DESCRIPTOR, state.in_flight);
 #endif
@@ -413,7 +415,8 @@ __device__ __forceinline__ int experimental_moe_prepare_batch(
 #endif
 #if NAS_SELECTOR_FIFO
   auto selected = experimental_moe_select_fifo(
-      state.pending, state.operators, state.fifo, decision_now, eligible_ops, timing);
+      state.pending, state.operators, state.fifo, decision_now, eligible_ops, timing,
+      &next_bin_deadline);
 #elif NAS_SELECTOR_HISTOGRAM
   auto selected = experimental_moe_select_histogram(
       state.pending, state.operators, state.selection, decision_now, eligible_ops, timing);
@@ -427,6 +430,9 @@ __device__ __forceinline__ int experimental_moe_prepare_batch(
   auto selection_end = nas_probe::clock();
 #endif
   if (selected.op_id < 0) {
+#if !NAS_SELECTOR_FIFO
+    next_bin_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
+#endif
 #ifdef NAS_SLOT_POOL_STATS_ADDRESS
     dense_prompt_probe::attempt(dense_prompt_probe::NO_ELIGIBLE, state.in_flight);
 #endif
@@ -826,6 +832,38 @@ __device__ __forceinline__ void execute_worker_experimental_moe(
 #include "lockstep_restart.cuh"
 #endif
 
+#if NAS_SELECTOR_FIFO
+enum class SchedulerWake { idle, completion, control, deadline, host };
+
+// Observe readiness only. Phase 1 takes its own completion snapshot and owns
+// every dequeue, retirement, slot transition and FIFO append.
+__device__ __forceinline__ SchedulerWake experimental_moe_wake_reason(
+    ResidentRuntimeConfig const &config, unsigned long long completion_cursor,
+    unsigned long long event_cursor, unsigned long long next_bin_deadline
+#if defined(MODE_ONLINE_PINNED)
+    , OnlineIdleState *online
+#endif
+    ) {
+  if (completion_cursor < experimental_moe_acquire(config.completion_queue_last_ready_data_id))
+    return SchedulerWake::completion;
+  if (event_cursor < experimental_moe_acquire(config.sched_queue_last_ready_event_id))
+    return SchedulerWake::control;
+
+  bool need_clock = next_bin_deadline != EXPERIMENTAL_MOE_NO_DEADLINE;
+#if defined(MODE_ONLINE_PINNED)
+  need_clock |= online && online->retry_armed();
+#endif
+  auto now = need_clock ? experimental_moe_now() : 0ULL;
+  if (next_bin_deadline != EXPERIMENTAL_MOE_NO_DEADLINE && now >= next_bin_deadline)
+    return SchedulerWake::deadline;
+#if defined(MODE_ONLINE_PINNED)
+  if (online && online_progress_possible(config, *online, now))
+    return SchedulerWake::host;
+#endif
+  return SchedulerWake::idle;
+}
+#endif
+
 __device__ __forceinline__ void execute_scheduler_experimental_moe(
     ResidentRuntimeConfig config) {
   if (threadIdx.x != 0) return;
@@ -834,9 +872,17 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
   NasMoeOccupancy occupancy(config.num_request_slots, config.num_contexts);
   size_t worker_positions[MAX_WORKER_PER_SCHEDULER] = {};
   unsigned long long completion_cursor = 0u, event_cursor = 0u;
+  unsigned long long next_bin_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
   int next_worker = 0;
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+  NasSchedulerWakeStats wake_stats;
+#endif
 #if defined(MODE_ONLINE_PINNED)
   bool online_stopping = false; // Publish shutdown once, then consume it normally.
+  OnlineIdleState *watch_host = nullptr; // FIFO bootstrap enables the idle host probe.
+#if NAS_SELECTOR_FIFO
+  OnlineIdleState online_idle{};
+#endif
 #endif
 #ifdef NAS_INVESTIGATE_LOCKSTEP_RESTART
   // A local held[] array raises the scheduler launch's local-memory demand.
@@ -846,6 +892,27 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
   lockstep.initialize();
 #endif
   while (true) {
+#if NAS_SELECTOR_FIFO
+    auto wake = experimental_moe_wake_reason(config, completion_cursor, event_cursor,
+        next_bin_deadline
+#if defined(MODE_ONLINE_PINNED)
+        , online_stopping ? nullptr : watch_host
+#endif
+        );
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+    ++wake_stats.probes[static_cast<unsigned>(wake)];
+#endif
+    if (wake == SchedulerWake::idle) {
+#ifdef NAS_SCHED_IDLE_PROBE
+      NAS_SCHED_IDLE_PROBE(); // Test fixture can release a held producer here.
+#endif
+      __nanosleep(10);
+      continue;
+    }
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+    ++wake_stats.decisions;
+#endif
+#endif
     NAS_SCHED_TRACE_LOOP();
     bool progress = false;
     // Phase 1. Only the published prefix at entry belongs to this turn.
@@ -970,7 +1037,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
         // Poll once even if every slot is idle. Admission may post new controls.
         if (!online_polled) {
           online_polled = true;
-          if (poll_online_requests(config, online_stopping)) {
+          if (poll_online_requests(config, online_stopping, watch_host)) {
             progress = true;
             continue;
           }
@@ -1001,6 +1068,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
           enqueue_worker_item(config, worker, &worker_positions[worker], 0u);
         NAS_SCHED_TRACE_END(handle_control, NAS_SCHED_HANDLE_CONTROL, 1, event, 0, 0);
         occupancy.finish();
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+        wake_stats.finish();
+#endif
         NAS_SCHED_TRACE_FINISH();
 #ifdef NAS_LATENCY_PROBE
         nas_probe::finish();
@@ -1016,6 +1086,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
           , &occupancy, decision_now
 #endif
           ));
+#endif
+#if defined(MODE_ONLINE_PINNED) && NAS_SELECTOR_FIFO
+      if (event == static_cast<EventId>(config.end_event_index)) watch_host = &online_idle;
 #endif
 #ifndef NAS_INVESTIGATE_LOCKSTEP_RESTART
       bool bootstrap = event == static_cast<EventId>(config.end_event_index);
@@ -1037,7 +1110,12 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
     uint32_t prepared_count = 0;
     while (true) {
       NAS_SCHED_TRACE_BEGIN(dispatch);
-      int index = experimental_moe_prepare_batch(config, decision_now, next_worker, occupancy
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+      // A full pool returns from prepare_batch before it calls the selector.
+      wake_stats.fifo_scans += state.in_flight < EXPERIMENTAL_MOE_POOL;
+#endif
+      int index = experimental_moe_prepare_batch(config, decision_now, next_worker, occupancy,
+                                                next_bin_deadline
 #ifdef NAS_INVESTIGATE_ALL_ROWS
                                                  , lockstep.open_ops, lockstep.epoch
 #endif
@@ -1059,6 +1137,9 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
       experimental_moe_publish_batch(config, entry, worker_positions);
       NAS_SCHED_PUBLISH_END(publication, entry, state);
     }
+#ifdef NAS_MOE_WAKE_STATS_ADDRESS
+    wake_stats.published += prepared_count;
+#endif
     progress = progress || prepared_count != 0;
     if (!progress) {
       NAS_SCHED_TRACE_BEGIN(backoff);

@@ -485,24 +485,30 @@ advance_slot(ResidentRuntimeConfig const &config,
 }
 
 #if defined(MODE_ONLINE_PINNED)
-// Called once per controller loop. One scheduler owns admission, completion
+// Called once per decision. One scheduler owns admission, completion
 // publication and slot activation, so no additional GPU atomics are needed.
 __device__ __forceinline__ bool
-poll_online_requests(ResidentRuntimeConfig const &config, bool &stopping) {
+poll_online_requests(ResidentRuntimeConfig const &config, bool &stopping,
+                     OnlineIdleState *idle = nullptr) {
   if (*config.current_iteration == 0u || stopping) return false;
   bool progress = false;
-  bool unpublished = false;
-  int request_index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
-  bool request_ready = ld_acquire_sys_i32(&config.pinned_req_ready[request_index]) != 0;
+  bool reusable = false, unpublished = false, awaiting_ack = false;
+  bool request_ready = online_request_ready(config);
   for (uint32_t slot = 0; slot < static_cast<uint32_t>(config.num_request_slots); ++slot) {
     if (atomicAdd(&config.slot_state[slot], 0u) != REQUEST_SLOT_INACTIVE) continue;
     if (config.online_output_state[slot] == 1) {
-      progress = publish_online_completion(config, slot) || progress;
-      unpublished |= config.online_output_state[slot] == 1;
+      if (!publish_online_completion(config, slot)) {
+        unpublished = true;
+        continue;
+      }
+      progress = true;
     }
     if (config.request_rids[slot] >= 0) {
-      if (config.online_output_state[slot] != 2 ||
-          ld_acquire_sys_i32(&config.pinned_step[slot]) != -1) continue;
+      if (config.online_output_state[slot] != 2) continue;
+      if (ld_acquire_sys_i32(&config.pinned_step[slot]) != -1) {
+        awaiting_ack = true;
+        continue;
+      }
       // The host has copied this row. Reuse is safe without clearing the KV
       // page: the next request starts at position zero and masks later tokens.
       st_release_sys_i32(&config.pinned_rid_at_row[slot], -1);
@@ -512,21 +518,22 @@ poll_online_requests(ResidentRuntimeConfig const &config, bool &stopping) {
       config.online_output_state[slot] = 0;
       progress = true;
     }
-    if (!request_ready) continue;
-    if (advance_slot(config, slot, config.slot_iteration[slot], true)) {
+    if (request_ready && advance_slot(config, slot, config.slot_iteration[slot], true)) {
       ++*config.active_request_slot_count;
       progress = true;
-      request_index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
-      request_ready = ld_acquire_sys_i32(&config.pinned_req_ready[request_index]) != 0;
+      request_ready = online_request_ready(config);
+    } else {
+      reusable = true;
     }
   }
-  // Host close first flushes its pending submissions, then sets shutdown.
-  // Final rows need not be acknowledged to exit: they remain allocated and
-  // readable until the host closes the runtime. Queued requests still drain.
-  int index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
-  if (ld_acquire_sys_i32(config.pinned_shutdown) != 0 &&
-      *config.active_request_slot_count == 0u && !unpublished &&
-      ld_acquire_sys_i32(&config.pinned_req_ready[index]) == 0) {
+  if (idle != nullptr) {
+    idle->reusable = reusable;
+    idle->unpublished = unpublished;
+    idle->awaiting_ack = awaiting_ack;
+    // Preserve a running interval across decisions until all output clears.
+    if (!idle->retry_armed()) idle->next_retry_ns = 0;
+  }
+  if (online_shutdown_ready(config, unpublished)) {
     terminate_schedulers(config);
     stopping = true;
     progress = true;

@@ -1,6 +1,6 @@
-// The resident scheduler and both resident workers run unchanged. A fourth CTA
-// stages two external predecessor completions. Existing trace sites let the
-// test hold a real producer or cross a deadline at a known program location.
+// The resident scheduler and both resident workers run the production GPU code.
+// A fourth CTA controls the arrival of external completions and a shutdown
+// message. Idle and trace hooks place the tested races at known program points.
 #define MIRAGE_BACKEND_USE_CUDA
 #define MIRAGE_GRACE_HOPPER
 #define MIRAGE_USE_CUTLASS_KERNEL 1
@@ -40,18 +40,20 @@
 #include "experimental_moe_types.h"
 using namespace mirage::runtime;
 using Word = unsigned long long;
-enum Scenario { Pool, Boundary };
+enum Scenario { Pool, Boundary, EmptyControl, LoneDeadline, CompletionBurst };
 constexpr Word timeout_ns = 5'000'000;
+constexpr Word pool_timeout_ns = 100'000;
 constexpr unsigned queue_size = 16;
+constexpr unsigned held_probes = 32;
 
 struct Hooks {
   Scenario scenario;
   ExperimentalMoeState *state;
   Word *reserved, *ready, *queues[2];
   Word trace[(END_TRACE_CAPACITY + 1) * 12];
-  Word deadline, wait_begin, wait_end;
-  unsigned staged, release_writer, writer_published, full_turns, release_first,
-      release_rest, stopped, ordinary;
+  Word wake_stats[8], deadline, wait_begin, wait_end;
+  unsigned staged, release_writer, writer_published, idle_while_pending, ordinary_retired,
+      release_first, release_rest, stopped, ordinary;
 };
 __device__ Hooks *hooks;
 #define END_TRACE_BUFFER_ADDRESS (hooks->trace)
@@ -87,7 +89,9 @@ __device__ void record(Word ts, int kind, Word epoch, Word task, Word data,
       while (end_trace_clock() < hooks->deadline) __nanosleep(64);
       hooks->wait_end = end_trace_clock();
     }
-  } else {
+  } else if (hooks->scenario == Pool) {
+    if (kind == 70 && data == 6) hooks->deadline = ts + pool_timeout_ns;
+    if (kind == 8 && data == 1) hooks->ordinary_retired = 1;
     if (kind == 71 && epoch <= 3) {
       // Read the actual ring words. No tagged store can precede any of
       // these three reservations, even if its ready release were deferred.
@@ -111,14 +115,26 @@ __device__ void record(Word ts, int kind, Word epoch, Word task, Word data,
 #undef ETRACE_AT
 #define ETRACE(...) record(end_trace_clock(), __VA_ARGS__)
 #define ETRACE_AT(...) record(__VA_ARGS__)
+#define NAS_MOE_WAKE_STATS_ADDRESS (hooks->wake_stats)
 #include "experimental_moe_scheduler_trace.cuh"
-#undef NAS_SCHED_TRACE_LOOP
-__device__ void begin_turn() {
-  if (hooks->scenario == Pool && hooks->state->next_sequence == 3 &&
-      hooks->state->in_flight == 3 && ++hooks->full_turns == 2)
-    signal(hooks->release_first); // One entire decision ran with no free entry.
+__device__ void missed_probe(NasSchedulerWakeStats const &stats) {
+  if (hooks->scenario == EmptyControl) {
+    // The producer cannot post the control until we have seen empty polls.
+    ensure(!stats.decisions && !stats.fifo_scans);
+    if (stats.probes[0] == held_probes) signal(hooks->release_writer);
+  } else if (hooks->scenario == Pool && hooks->ordinary_retired &&
+             hooks->state->in_flight == 3 && hooks->state->next_sequence == 3 &&
+             end_trace_clock() >= hooks->deadline) {
+    // A and its ordinary successor have retired. Three descriptors remain
+    // live on the two workers, and a below-threshold bin is past its deadline.
+    ensure(stats.decisions == 2 && stats.fifo_scans == 3);
+    if (++hooks->idle_while_pending == held_probes) signal(hooks->release_first);
+  } else if (hooks->scenario == LoneDeadline && hooks->state->fifo.active_count) {
+    ensure(stats.decisions == 1 && stats.fifo_scans == 1);
+    ++hooks->idle_while_pending;
+  }
 }
-#define NAS_SCHED_TRACE_LOOP() begin_turn()
+#define NAS_SCHED_IDLE_PROBE() missed_probe(wake_stats)
 #include "resident_persistent_kernel.cuh"
 
 // The transpiler normally supplies these task bodies and the host graph.
@@ -156,8 +172,6 @@ void setup(Fixture &f, Scenario scenario) {
   c.experimental_moe = &f.moe;
   c.num_local_schedulers = 1;
   c.num_workers = 2;
-  c.num_data = scenario == Pool ? 7 : 5;
-  c.num_terminal_data = scenario == Pool ? 6 : 3;
   c.num_control_tasks = 1;
   c.data_slot_ids = f.slot;
   c.data_edge_offsets = f.offsets;
@@ -196,27 +210,22 @@ void setup(Fixture &f, Scenario scenario) {
     op.output = f.out;
     op.timeout_ns = timeout_ns;
   }
-  f.tasks[0].task_type = TASK_TERMINATE;
-  for (int d = 0; d < c.num_data; ++d) {
-    f.slot[d] = f.data_for_task[d + 1] = d;
-    f.task_for_data[d] = d + 1;
-    f.tasks[d + 1].task_type = TASK_IDENTITY;
-    f.pred[d] = 1;
-    for (unsigned i = 0; i < EXPERIMENTAL_MOE_H; ++i) {
-      f.a[d][i] = __float2bfloat16(float(d));
-      f.b[d][i] = __float2bfloat16(float(i % 16));
-    }
-  }
   if (scenario == Pool) {
-    // One external completion releases an ordinary task and four eligible
-    // bins. The last bin contains two rows in deliberately reversed slot order.
+    c.num_data = 7;
+    c.num_terminal_data = 6;
+    // The first three eligible bins fill the pool. The fourth bin's two rows
+    // are in reversed slot order and must wait for its deadline and a descriptor.
     int ops[] = {-1, 4, 0, 1, 2, 3, 3};
     uint32_t edges[] = {1, 2, 3, 4, 6, 5};
     std::copy_n(ops, 7, f.op);
     std::copy_n(edges, 6, f.edges);
     std::fill(f.offsets + 1, f.offsets + 8, 6u);
     f.moe.operators[4].enabled = 0;
-  } else {
+    f.moe.operators[3].threshold = 3;
+    f.moe.operators[3].timeout_ns = pool_timeout_ns;
+  } else if (scenario == Boundary) {
+    c.num_data = 5;
+    c.num_terminal_data = 3;
     // A -> rows 2 and 3; B -> row 4. Rows 2 and 4 share a bin. Row
     // 3 alone is below threshold and its deadline is crossed during prepare.
     int ops[] = {-1, -1, 0, 1, 0};
@@ -225,6 +234,36 @@ void setup(Fixture &f, Scenario scenario) {
     f.offsets[1] = 2;
     std::fill(f.offsets + 2, f.offsets + 6, 3u);
     f.moe.operators[1].threshold = 2;
+  } else if (scenario == LoneDeadline) {
+    c.num_data = 2;
+    c.num_terminal_data = 1;
+    f.op[0] = -1;
+    f.op[1] = 0;
+    f.edges[0] = 1;
+    f.offsets[1] = f.offsets[2] = 1;
+    f.moe.operators[0].threshold = 2;
+  } else if (scenario == CompletionBurst) {
+    c.num_data = 4;
+    c.num_terminal_data = 1;
+    // All three external predecessors must be consumed to release row 3.
+    for (uint32_t d = 0; d < 3; ++d) {
+      f.op[d] = -1;
+      f.edges[d] = 3;
+      f.offsets[d + 1] = d + 1;
+    }
+    f.op[3] = 0;
+    f.offsets[4] = 3;
+  }
+  f.tasks[0].task_type = TASK_TERMINATE;
+  for (int d = 0; d < c.num_data; ++d) {
+    f.slot[d] = f.data_for_task[d + 1] = d;
+    f.task_for_data[d] = d + 1;
+    f.tasks[d + 1].task_type = TASK_IDENTITY;
+    f.pred[d] = scenario == CompletionBurst && d == 3 ? 3u : 1u;
+    for (unsigned i = 0; i < EXPERIMENTAL_MOE_H; ++i) {
+      f.a[d][i] = __float2bfloat16(float(d));
+      f.b[d][i] = __float2bfloat16(float(i % 16));
+    }
   }
 }
 
@@ -237,9 +276,19 @@ __global__ __launch_bounds__(256, 1) void run(Fixture *f) {
     wait_for(hooks->staged);
     execute_scheduler_experimental_moe(f->cfg);
   } else if (!threadIdx.x) {
+    if (hooks->scenario == EmptyControl) {
+      signal(hooks->staged);
+      wait_for(hooks->release_writer);
+      publish_scheduler_event(f->cfg, 0, 0);
+      return;
+    }
     ResidentCompletionRing ring{f->completion, &f->completion_free, &f->completion_ready, queue_size};
     ring.push(make_completion_item(1, 0));
-    if (hooks->scenario == Pool) { signal(hooks->staged); return; }
+    if (hooks->scenario == CompletionBurst) {
+      ring.push(make_completion_item(1, 1));
+      ring.push(make_completion_item(1, 2));
+    }
+    if (hooks->scenario != Boundary) { signal(hooks->staged); return; }
     Word ticket = ring.reserve_and_write(make_completion_item(1, 1));
     signal(hooks->staged);
     wait_for(hooks->release_writer);
@@ -257,9 +306,11 @@ void verify(Fixture const &f) {
         f.terminal == unsigned(f.cfg.num_terminal_data), "two worker stops and all joins");
   check(!f.moe.in_flight && !f.moe.fifo.active_count && f.h.ordinary == unsigned(pool),
         "shutdown state and ordinary fallback");
-  for (int d = 2; d < f.cfg.num_data; ++d)
+  for (int d = 0; d < f.cfg.num_data; ++d) {
+    if (f.op[d] < 0 || !f.moe.operators[f.op[d]].enabled) continue;
     for (unsigned i = 0; i < EXPERIMENTAL_MOE_H; ++i)
       check(__bfloat162float(f.out[d][i]) == float(d + i % 16), "native ADD output");
+  }
 
   Word const *trace = f.h.trace;
   check(trace[0] <= END_TRACE_CAPACITY && !trace[1], "complete trace");
@@ -287,6 +338,11 @@ void verify(Fixture const &f) {
     if (kind == 72) { check(r[6] < 5, "valid member sequence"); members[r[6]].push_back(data); }
     if (kind == 92) { check(seq < 5, "valid worker sequence"); pool_indices[seq] = r[6]; }
   }
+  auto const &stats = f.h.wake_stats;
+  enum Stat { Miss, Completion, Control, Deadline, Host, Decisions, Scans, Published };
+  check(stats[Completion] + stats[Control] + stats[Deadline] + stats[Host] == stats[Decisions] && !stats[Host],
+        "one first-observed wake reason per full decision");
+  check(stats[Published] == workers.size(), "published counter matches real queue enqueues");
   if (pool) {
     check(events == Events{{reserve,1}, {reserve,2}, {reserve,3}, {publish,1},
                            {publish,2}, {publish,3}, {reserve,4}, {publish,4}},
@@ -294,11 +350,13 @@ void verify(Fixture const &f) {
     check(workers == std::vector<unsigned>{1,0,1,0}, "worker rotation through a busy worker");
     check(policy[1] == policy[2] && policy[2] == policy[3] && policy[4] > policy[3],
           "pool-bound turn cutoff");
-    check(f.h.full_turns >= 2 && pool_indices == std::vector<unsigned>{UINT32_MAX,0,1,2,0} &&
-          members[4] == std::vector<unsigned>{6,5}, "full turn, generation reuse and FIFO carryover");
-    std::printf("POOL reservations 1,2,3 precede enqueues 1,2,3; workers 1,0,1; "
-                "sequence 4 reuses descriptor 0 for rows 6,5; stopped=%u\n", f.h.stopped);
-  } else {
+    check(f.h.idle_while_pending >= held_probes && !stats[Deadline] && reasons[4] == 2 &&
+          policy[4] >= f.h.deadline && pool_indices == std::vector<unsigned>{UINT32_MAX,0,1,2,0} &&
+          members[4] == std::vector<unsigned>{6,5}, "expired full pool, generation reuse and FIFO carryover");
+    std::printf("POOL workers 1,0,1; %u expired full-pool misses at 2 decisions/3 scans; "
+                "completion released descriptor 0 for sequence 4 (rows 6,5); stopped=%u\n",
+                f.h.idle_while_pending, f.h.stopped);
+  } else if (f.h.scenario == Boundary) {
     check(events == Events{{reserve,1}, {publish,1}, {reserve,2}, {reserve,3},
                            {publish,2}, {publish,3}}, "separate boundary decisions");
     check(members[1] == std::vector<unsigned>{2} && members[2] == std::vector<unsigned>{3} &&
@@ -307,9 +365,35 @@ void verify(Fixture const &f) {
           ready[4] == policy[2] && policy[2] == policy[3], "completion snapshot and common admission time");
     check(f.h.writer_published && f.h.wait_begin < f.h.deadline && f.h.wait_end >= f.h.deadline &&
           policy[2] >= f.h.deadline && reasons[2] == 2, "deadline crossed within the first prepare");
+    check(stats[Decisions] == stats[Completion], "published B takes wake priority over the due deadline");
     std::printf("BOUNDARY ready tail 1/reserved 2; B published during A's handler; "
                 "first=%llu deadline=%llu prepare_hold=[%llu,%llu] next=%llu; stopped=%u\n",
                 policy[1], f.h.deadline, f.h.wait_begin, f.h.wait_end, policy[2], f.h.stopped);
+  } else if (f.h.scenario == EmptyControl) {
+    check(stats[Miss] >= held_probes && stats[Decisions] == 1 && stats[Control] == 1 && stats[Scans] == 0,
+          "empty queues and bins wake only for delayed control");
+    std::printf("EMPTY misses=%llu full_decisions=%llu control=%llu fifo_scans=%llu stopped=%u\n",
+                stats[Miss], stats[Decisions], stats[Control], stats[Scans], f.h.stopped);
+  } else if (f.h.scenario == LoneDeadline) {
+    Word due = ready[1] + timeout_ns;
+    check(members[1] == std::vector<unsigned>{1} && reasons[1] == 2 && policy[1] >= due &&
+          f.h.idle_while_pending > 0 && stats[Decisions] == 3 && stats[Completion] == 2 &&
+          stats[Deadline] == 1 && stats[Scans] == 3, "no additional producer traffic before lone deadline");
+    std::printf("LONE pending_misses=%u ready=%llu deadline=%llu decision=%llu lag_ns=%llu "
+                "full_decisions=%llu deadline_wakes=%llu fifo_scans=%llu\n", f.h.idle_while_pending,
+                ready[1], due, policy[1], policy[1] - due, stats[Decisions], stats[Deadline], stats[Scans]);
+  } else {
+#ifdef NAS_INVESTIGATE_COMPLETION_BUDGET
+    constexpr unsigned limit = NAS_INVESTIGATE_COMPLETION_BUDGET;
+#else
+    constexpr unsigned limit = 3; // All three staged completions fit in one snapshot.
+#endif
+    unsigned prefix_decisions = (3 + limit - 1) / limit;
+    check(members[1] == std::vector<unsigned>{3} && !f.pred[3] &&
+          stats[Completion] == prefix_decisions + 1 && stats[Decisions] == stats[Completion],
+          "all staged completions consumed from an unchanged published tail");
+    std::printf("BURST initial_tail=3 prefix_decisions=%u completion_wakes=%llu batches=%llu\n",
+                prefix_decisions, stats[Completion], stats[Published]);
   }
 }
 
@@ -321,7 +405,7 @@ int main() {
   check(gpu.major == 9 && gpu.cooperativeLaunch && active * gpu.multiProcessorCount >= 4,
         "four co-resident Hopper blocks");
   std::printf("GPU %s; 1 resident scheduler, 2 resident workers, 1 completion producer\n", gpu.name);
-  for (auto scenario : {Pool, Boundary}) {
+  for (auto scenario : {EmptyControl, LoneDeadline, Pool, Boundary, CompletionBurst}) {
     Fixture *f;
     CUDA_CHECK(cudaMallocManaged(&f, sizeof(Fixture)));
     new (f) Fixture{};

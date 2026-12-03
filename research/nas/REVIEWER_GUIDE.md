@@ -91,6 +91,11 @@ prediction is saved but is not fed back through attention before admitting B.
 ## One controller iteration
 
 `execute_scheduler_experimental_moe()` uses lane 0 of one scheduler CTA.
+The FIFO scheduler waits for a published completion or control, the earliest
+bin deadline with a free descriptor, or actionable online work. During this
+wait it reads the queue tails and backs off without scanning the bins. The
+last unsuccessful FIFO scan supplies the deadline. A full descriptor pool
+disarms it until a completion frees space.
 
 1. Read the completion ring’s published tail once and sample GPU wall time.
    Handle every completion below that tail, including logical joins and descriptor
@@ -102,8 +107,12 @@ prediction is saved but is not fed back through attention before admitting B.
    `state.prepared_dispatches`.
 3. Publish those tagged items to worker queues in selection order. A worker can
    receive several items in one decision. A completion published after the
-   captured tail becomes input to the next decision. An idle turn uses the
-   existing short backoff.
+   captured tail becomes input to the next decision.
+
+Online admission checks the host request flag while a slot is reusable.
+If the host holds output rows or its completion ring is full, the idle probe
+checks for release every 10 µs. Phase 1 still verifies ownership before reuse.
+The flat and histogram comparison selectors retain their per-turn polling.
 
 The binned host initializer requires one local scheduler, 1–16 workers, and one GPU. 
 **More than 16 workers or more than one scheduler are currently rejected by

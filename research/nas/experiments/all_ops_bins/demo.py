@@ -97,7 +97,7 @@ def make_kernel(torch, mi, slots, workers):
 
 
 @contextmanager
-def compilation(args, output, trace, queue_size):
+def compilation(args, output, trace, queue_size, wake_stats=None):
     module = importlib.import_module('mirage.mpk.persistent_kernel')
     original = module.get_compile_command
     commands = []
@@ -113,6 +113,8 @@ def compilation(args, output, trace, queue_size):
             f'-DNAS_MOE_WORKER_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={1 << (2 * args.requests * 64 + 3).bit_length()}']
+        if wake_stats is not None:
+            flags.append(f'-DNAS_MOE_WAKE_STATS_ADDRESS={wake_stats.data_ptr()}ULL')
         if trace is not None:
             flags += [f'-I{ROOT / "demo/context_io"}', '-DMIRAGE_END_TRACE',
                 f'-DEND_TRACE_BUFFER_ADDRESS={trace.data_ptr()}ULL',
@@ -201,6 +203,8 @@ def main():
     parser.add_argument('--descriptors', type=int, default=16)
     parser.add_argument('--trials', type=int, default=2, help='Reset/reuse the compiled invocation')
     parser.add_argument('--trace', action='store_true')
+    parser.add_argument('--wake-stats', action='store_true',
+                        help='Count FIFO idle polls, wake reasons, decisions, scans and publications')
     parser.add_argument('--trace-capacity', type=int, default=2000000)
     parser.add_argument('--compile-only', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
@@ -274,6 +278,7 @@ def main():
         generated = torch.empty((contexts, 1), dtype=torch.int64, device='cuda')
         saved = torch.empty((contexts, H), dtype=torch.bfloat16, device='cuda')
         trace = torch.zeros((args.trace_capacity + 1, 12), dtype=torch.int64, device='cuda') if args.trace else None
+        wake_stats = torch.empty(8, dtype=torch.int64, device='cuda') if args.wake_stats else None
         # A decode pass could dispatch each KV head separately. Charging the
         # same worst case for every consumed prefill token bounds mixed batches.
         per_token = sum((R if row['operator'] in ('gate_up', 'down') else
@@ -284,7 +289,7 @@ def main():
         save(out / 'queue_capacity_proof.json', dict(consumed_token_bound=contexts,
             worker_items_per_token_bound=per_token, total_work_bound=bound, queue_size=queue_size,
             attention='one item and one completion per descriptor, bounded above by one per KV head per consumed token'))
-        with compilation(args, out, trace, queue_size):
+        with compilation(args, out, trace, queue_size, wake_stats):
             pk.compile(context_io=(inputs, saved, buffers['slot_ids'], buffers[f'layer{LAYERS-1}_final']),
                 context_chunk_size=P, context_prefill=(prompt_lengths, lengths),
                 context_autoregressive=(buffers['predicted_tokens'], generated), output_dir=str(out))
@@ -310,6 +315,8 @@ def main():
             lengths.fill_(-1)
             if trace is not None:
                 trace.zero_()
+            if wake_stats is not None:
+                wake_stats.fill_(-1)
             torch.cuda.synchronize()
             begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             begin.record()
@@ -397,6 +404,16 @@ def main():
                 expected_argmax_calls=expected_argmax_calls,
                 expected_skipped_argmax_rows=skipped_argmax_rows,
                 numerical_failures=failures, matched_baseline=bool(args.baseline))
+            if wake_stats is not None:
+                names = ('idle_misses', 'completion', 'control', 'deadline', 'host',
+                         'decisions', 'fifo_scans', 'published')
+                counts = dict(zip(names, wake_stats.tolist()))
+                assert min(counts.values()) >= 0
+                assert sum(counts[name] for name in ('completion', 'control', 'deadline', 'host')) == counts['decisions']
+                assert counts['fifo_scans'] >= counts['published']
+                if trace_report is not None:
+                    assert counts['published'] == trace_report['physical_bins']
+                result['scheduler_wakes'] = counts
             if trace_report is not None:
                 result['trace'] = trace_report
             reports.append(result)

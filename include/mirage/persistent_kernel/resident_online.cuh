@@ -6,6 +6,58 @@
 #error "Resident online mode requires a finite NAS_RESIDENT_ONLINE_MAX_REQUESTS budget"
 #endif
 
+// Only the controller changes slot ownership. Its phase-one slot walk records
+// which host actions could make progress while both GPU queues are empty.
+struct OnlineIdleState {
+  bool reusable = false;
+  bool unpublished = false;
+  bool awaiting_ack = false;
+  uint64_t next_retry_ns = 0;
+
+  __device__ __forceinline__ bool retry_armed() const {
+    return unpublished || awaiting_ack;
+  }
+};
+
+__device__ __forceinline__ bool online_request_ready(ResidentRuntimeConfig const &config) {
+  int index = *config.gpu_req_head % MPK_PINNED_RING_CAPACITY;
+  return ld_acquire_sys_i32(&config.pinned_req_ready[index]) != 0;
+}
+
+__device__ __forceinline__ bool
+online_shutdown_ready(ResidentRuntimeConfig const &config, bool unpublished) {
+  // Closing the host first flushes all accepted submissions. Re-read the head
+  // after acquiring shutdown, even when every published output is still held.
+  return *config.active_request_slot_count == 0u && !unpublished &&
+         ld_acquire_sys_i32(config.pinned_shutdown) != 0 && !online_request_ready(config);
+}
+
+__device__ __forceinline__ bool online_progress_possible(
+    ResidentRuntimeConfig const &config, OnlineIdleState &idle, uint64_t now) {
+  if (idle.reusable && online_request_ready(config)) return true;
+  if (online_shutdown_ready(config, idle.unpublished)) return true;
+  if (!idle.retry_armed()) return false;
+
+  // The preceding phase-one walk already attempted publication and release.
+  // Start the interval on the first idle probe with a blocked output.
+  constexpr uint64_t retry_ns = 10000; // 10 microseconds of GPU wall time.
+  if (idle.next_retry_ns == 0) idle.next_retry_ns = now + retry_ns;
+  if (now < idle.next_retry_ns) return false;
+  idle.next_retry_ns = now + retry_ns;
+  if (idle.unpublished) {
+    int index = *config.gpu_comp_tail % MPK_PINNED_RING_CAPACITY;
+    if (ld_acquire_sys_i32(&config.pinned_comp_ready[index]) == 0) return true;
+  }
+  if (idle.awaiting_ack) {
+    for (int slot = 0; slot < config.num_request_slots; ++slot) {
+      // State 2 is set only for inactive rows and cleared before reuse.
+      if (config.online_output_state[slot] == 2 &&
+          ld_acquire_sys_i32(&config.pinned_step[slot]) == -1) return true;
+    }
+  }
+  return false;
+}
+
 // Reuse native MPK's pinned request ring and system-scope acquire/release
 // handshake. The host may submit while workers execute other slots. This
 // function never waits: a missing request simply leaves this slot inactive.

@@ -8,6 +8,8 @@
 
 namespace mirage { namespace runtime {
 
+constexpr unsigned long long EXPERIMENTAL_MOE_NO_DEADLINE = UINT64_MAX;
+
 // These helpers run on the single controller, and also in the CPU/GPU tests.
 // The caller establishes pending metadata before append and reserves a physical
 // descriptor before selection. Selection itself never removes any work.
@@ -69,7 +71,8 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     ExperimentalBatchOperator const (&operators)[EXPERIMENTAL_BATCH_OPERATORS],
     ExperimentalMoeFifo const &fifo, unsigned long long now,
     uint32_t eligible_ops = ~0u,
-    ExperimentalMoeSelectionTiming *timing = nullptr) {
+    ExperimentalMoeSelectionTiming *timing = nullptr,
+    unsigned long long *next_bin_deadline = nullptr) {
 #ifndef NAS_INVESTIGATE_ALL_ROWS
   (void)eligible_ops;
 #endif
@@ -83,6 +86,7 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
   ExperimentalMoeSelection selected;
   uint64_t best_time = UINT64_MAX;
   uint32_t best_key = UINT32_MAX;
+  unsigned long long earliest_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
   experimental_moe_selection_stamp(timing, 1);
 
   for (uint32_t i = 0; i < fifo.active_count; ++i) {
@@ -96,7 +100,7 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     uint32_t count = bin.count;
     uint64_t oldest = bin.oldest;
     bool threshold = count >= bin.threshold;
-    bool timeout = now - oldest >= bin.timeout_ns;
+    auto timeout_ns = bin.timeout_ns;
 #else
     uint32_t key = fifo.active[i];
     uint32_t op_id = key / EXPERIMENTAL_MOE_EXPERTS;
@@ -120,13 +124,21 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     uint64_t oldest = pending[fifo.head[key] / members_per_slot].ready_ns;
 #endif
     bool threshold = count >= op.threshold;
-    bool timeout = now - oldest >= op.timeout_ns;
+    auto timeout_ns = op.timeout_ns;
 #endif
+    if (!threshold && now - oldest < timeout_ns) {
+      // A winner's commit can change the head. Only a scan that finds no
+      // winner supplies the next deadline to the controller.
+      if (next_bin_deadline != nullptr && selected.op_id < 0) {
+        auto deadline = oldest + timeout_ns;
+        if (deadline < earliest_deadline) earliest_deadline = deadline;
+      }
+      continue;
+    }
     // Equal ages use (op_id, expert), independent of active-list swaps. This
     // intentionally replaces the old flat-member-index tie rule. Members of
     // the selected bin leave in FIFO arrival order, not flat slot order.
-    if ((threshold || timeout) &&
-        (oldest < best_time || (oldest == best_time && key < best_key))) {
+    if (oldest < best_time || (oldest == best_time && key < best_key)) {
       best_time = oldest;
       best_key = key;
       selected.op_id = op_id;
@@ -150,6 +162,8 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
       member = fifo.next[member];
     }
     selected.count = target;
+  } else if (next_bin_deadline != nullptr) {
+    *next_bin_deadline = earliest_deadline;
   }
   experimental_moe_selection_stamp(timing, 3);
   if (timing != nullptr) {
