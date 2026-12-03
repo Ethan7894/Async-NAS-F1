@@ -45,7 +45,7 @@ def dense_summary(output, reports):
         'and compiled dense dimensions. Mode selection only enables QKV and/or W_O bins.', '',
         f"MoE B/T is 8 rows / 100 microseconds. Dense B/T is {first['dense_threshold']} rows / "
         f"{first['dense_timeout_us']} microseconds. Capacity and the shared descriptor pool are both 16. "
-        f"Completion drain budget is {first['completion_budget']}. FIFO keeps the oldest-eligible rule, "
+        f"Completion drain budget is {first['completion_budget'] or 'the full published prefix'}. FIFO keeps the oldest-eligible rule, "
         '(op_id, expert) tie rule, and readiness/ownership guards. Companion policies are off.', '',
         'Each mode has one uninstrumented control and a separate diagnostic invocation. '
         'Loading happens once; compilation, loading, and host analysis are outside invocation timing. '
@@ -105,7 +105,7 @@ def write_report(output):
         old = next((x for x in reports if x['selector']==reference_selector and
             x['instrumentation']==r['instrumentation'] and x['completion_budget']==r['completion_budget']),None)
         speed = f"{old['invocation_seconds']/r['invocation_seconds']:.3f}x" if old else 'not run'
-        text.append(f"| {r['variant']} | {r['completion_budget']} | {r['invocation_seconds']:.6f} | "
+        text.append(f"| {r['variant']} | {r['completion_budget'] or 'full prefix'} | {r['invocation_seconds']:.6f} | "
             f"{r['generated_tokens']} | {r['generated_tokens']/r['invocation_seconds']:.3f} | {speed} | {r['passed']} |")
     if dense_comparison:
         text = dense_summary(output, reports)

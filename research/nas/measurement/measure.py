@@ -52,8 +52,7 @@ def compile_options(args, out, pointers, variant):
     def command(*positional, **keywords):
         cmd = [x for x in original(*positional, **keywords) if x != '-arch=sm_90a']
         policy = variant.split('_', 1)[1]
-        flags = [f'-DNAS_INVESTIGATE_COMPLETION_BUDGET={args.completion_budget}',
-            f'-DNAS_SELECTOR_HISTOGRAM={int(policy == "histogram")}',
+        flags = [f'-DNAS_SELECTOR_HISTOGRAM={int(policy == "histogram")}',
             f'-DNAS_SELECTOR_FIFO={int(policy.startswith("fifo"))}',
             f'-DNAS_FIFO_CACHE_OLDEST={int(policy in ("fifo_cached", "fifo_cached_unchecked", "fifo_hot"))}',
             f'-DNAS_FIFO_SKIP_STATIC_CHECKS={int(policy in ("fifo_cached_unchecked", "fifo_hot"))}',
@@ -64,6 +63,8 @@ def compile_options(args, out, pointers, variant):
             f'-DNAS_MOE_WORKER_QUEUE_LEN={args.work_queue_capacity}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={args.work_queue_capacity}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={args.control_queue_capacity}']
+        if args.completion_budget is not None:
+            flags.append(f'-DNAS_INVESTIGATE_COMPLETION_BUDGET={args.completion_budget}')
         if variant.startswith('diagnostic'):
             flags += ['-DNAS_LATENCY_PROBE=1', '-DNAS_LATENCY_CHUNK_ROWS=4',
                       f'-DNAS_LATENCY_ADDRESS={pointers.data_ptr()}ULL']
@@ -357,7 +358,8 @@ if __name__=='__main__':
     parser.add_argument('--dense-batch-rows',type=int,default=8)
     parser.add_argument('--dense-timeout-us',type=int,default=100)
     parser.add_argument('--compare-loader',action='store_true',help='Time and byte-check original loading before packed loading')
-    parser.add_argument('--completion-budget',type=int,choices=(1,16),default=1)
+    parser.add_argument('--completion-budget', type=int, choices=(1, 16),
+                        help='Optional diagnostic cap on completions per decision (default: full published prefix)')
     parser.add_argument('--baseline-outputs',type=Path,required=True)
     parser.add_argument('--task-capacity',type=int,default=250000)
     parser.add_argument('--budget-seconds',type=int,default=6900)

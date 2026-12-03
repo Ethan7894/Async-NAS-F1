@@ -281,6 +281,28 @@ struct alignas(16) ExperimentalMoeBatch {
   alignas(16) int32_t mask[EXPERIMENTAL_MOE_EXPERTS + 4];
 };
 
+struct PreparedDispatch {
+  uint32_t descriptor_index, worker;
+};
+
+// Diagnostic boundaries only. The controller aggregates successful selections
+// after publishing their descriptors.
+struct ExperimentalMoeSelectionTiming {
+  unsigned long long boundary[5] = {};
+  uint32_t groups = 0u;
+};
+
+#ifdef NAS_DISPATCH_BREAKDOWN
+struct ExperimentalMoeDispatchTiming {
+  unsigned long long begin, lookup_end, selection_end, descriptor_end;
+#ifdef NAS_SELECTOR_BREAKDOWN
+  ExperimentalMoeSelectionTiming selector;
+  uint32_t group_count;
+  unsigned long long membership_begin, membership_end;
+#endif
+};
+#endif
+
 // Temporary bin statistics owned by the ONE controller. Separate arrays keep
 // the 16-bit counts compact (a count/timestamp struct would have padding).
 // A MoE token routes to distinct experts, so each expert bin has at most S*P
@@ -377,5 +399,16 @@ struct ExperimentalMoeState {
   bool selection_seen[EXPERIMENTAL_MOE_PENDING_ROWS];
 #endif
   ExperimentalMoeBatch batches[EXPERIMENTAL_MOE_POOL];
+  // Controller-only scratch. Only this decision's prepared prefix is read.
+  PreparedDispatch prepared_dispatches[EXPERIMENTAL_MOE_POOL];
+#ifdef NAS_LATENCY_DIAGNOSTIC
+  unsigned long long prepare_duration_ns[EXPERIMENTAL_MOE_POOL];
+#endif
+#if defined(NAS_DENSE_PROMPT_STATS_ADDRESS) || defined(NAS_SELECTOR_BREAKDOWN)
+  uint32_t prepared_reason[EXPERIMENTAL_MOE_POOL];
+#endif
+#ifdef NAS_DISPATCH_BREAKDOWN
+  ExperimentalMoeDispatchTiming prepared_timing[EXPERIMENTAL_MOE_POOL];
+#endif
 };
 }} // namespace mirage::runtime

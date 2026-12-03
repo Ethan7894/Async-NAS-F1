@@ -80,13 +80,15 @@ __device__ __forceinline__ Word *completion(bool batch, Word id) {
 __device__ __forceinline__ void retire(Word *record) {
   if (record) record[4] = clock();
 }
-__device__ __forceinline__ void scope(int kind, bool result, Word begin, Word end) {
+__device__ __forceinline__ void scope_elapsed(int kind, bool result, Word duration) {
   // One controller owns all statistics. This avoids an unbounded poll trace
   // and a large scheduler-local array. Nested logical completion is reported
   // separately and must not be added to its enclosing handler a second time.
   Word *stat = buffer(SCHEDULER) + (kind * 2 + result) * 3;
-  Word duration = end - begin;
   stat[0]++; stat[1] += duration; if (duration > stat[2]) stat[2] = duration;
+}
+__device__ __forceinline__ void scope(int kind, bool result, Word begin, Word end) {
+  scope_elapsed(kind, result, end - begin);
 }
 #ifdef NAS_DISPATCH_BREAKDOWN
 enum DispatchOutcome { NO_DESCRIPTOR, NO_ELIGIBLE, PUBLISHED };

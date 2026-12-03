@@ -27,7 +27,7 @@ explanations belong in `research/nas/REVIEWER_GUIDE.md` and `HOW_TO_RUN.md`.
 
 | Concern | Starting files / symbols |
 |---|---|
-| Controller and workers | `include/mirage/persistent_kernel/experimental_moe_runtime.cuh`: `execute_scheduler_experimental_moe`, `experimental_moe_ready`, `experimental_moe_dispatch`, `experimental_moe_complete_logical`, `execute_worker_experimental_moe` |
+| Controller and workers | `include/mirage/persistent_kernel/experimental_moe_runtime.cuh`: `execute_scheduler_experimental_moe`, `experimental_moe_ready`, `experimental_moe_prepare_batch`, `experimental_moe_publish_batch`, `experimental_moe_complete_logical`, `execute_worker_experimental_moe` |
 | Bin membership and selection | `experimental_moe_fifo.h`: append/select/commit; `experimental_moe_types.h`: pending records, FIFO, operators, members, descriptors |
 | Host bindings and validation | `experimental_moe_host.cuh`: `init_experimental_moe` |
 | Per-slot lifecycle | `resident_slot_restart.cuh`: `prepare_prefill_request`, `advance_slot`, `dispatch_slot`, `handle_slot_restart_event`, `make_slot_restart_plan` |
@@ -66,8 +66,10 @@ diagnostic paths coexist.
   members within each bin are in arrival order.
 - FIFO selection chooses the oldest eligible bin, with key as the equal-age
   tie-breaker, then at most 16 members. Eligibility is threshold OR timeout.
-  First-eligible early exit, draining dispatches in a loop, companions, and
-  cohort gating are policy changes, not equivalent metadata optimizations.
+  One decision
+  drains the published completion prefix and its control events, reserves all
+  eligible batches that fit, then publishes them in order. First-eligible early
+  exit, companions, and cohort gating change the scheduling policy.
 - The controller owns FIFO/pending/join mutations. Workers read published
   descriptors. Preserve release/acquire publication, CTA synchronization,
   captured member epochs, and the descriptor's immutable lifetime.

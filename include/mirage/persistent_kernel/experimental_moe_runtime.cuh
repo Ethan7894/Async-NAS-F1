@@ -20,7 +20,7 @@
 
 __device__ __forceinline__ unsigned long long experimental_moe_now() {
   unsigned long long now;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now) :: "memory");
   return now;
 }
 
@@ -200,7 +200,7 @@ __device__ __forceinline__ void experimental_moe_delay_branch(
 // bit expresses undispatched work; an immutable descriptor tracks dispatched work.
 __device__ __forceinline__ void experimental_moe_ready(
     ResidentRuntimeConfig const &config, DataId data, uint32_t epoch,
-    int &next_worker, size_t *worker_positions, NasMoeOccupancy &occupancy
+    unsigned long long decision_now, int &next_worker, size_t *worker_positions, NasMoeOccupancy &occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
     , uint32_t (&ready_count)[EXPERIMENTAL_BATCH_OPERATORS], uint32_t cohort_epoch
 #endif
@@ -280,11 +280,10 @@ __device__ __forceinline__ void experimental_moe_ready(
   uint32_t const members = member_rows * op.num_branches;
   state.active_data[slot] = data;
   state.remaining_branches[slot] = members;
-  unsigned long long ready_ns = experimental_moe_now();
   pending.data_id = data;
   pending.epoch = epoch;
   pending.op_id = static_cast<uint32_t>(op_id);
-  pending.ready_ns = ready_ns;
+  pending.ready_ns = decision_now;
 #ifdef NAS_SELECTOR_BREAKDOWN
   auto membership_begin = nas_probe::clock();
 #endif
@@ -294,25 +293,26 @@ __device__ __forceinline__ void experimental_moe_ready(
       pending.experts[token][branch] = expert;
       pending.pending_mask |= 1u << (token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch);
 #if NAS_SELECTOR_FIFO
-      // ready_ns is monotonic on our one controller: append is O(1), with no
-      // age sorting. One flat position can belong to only one pending bin.
+      // Rows admitted in one decision have the same age. FIFO order breaks
+      // ties between members of the same bin.
       uint32_t key = uint32_t(op_id) * EXPERIMENTAL_MOE_EXPERTS + expert;
       uint32_t member = (slot * EXPERIMENTAL_MOE_CHUNK_ROWS + token) *
                             EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch;
       require_request_slot_invariant(
-          experimental_moe_fifo_append(state.fifo, key, member, ready_ns,
+          experimental_moe_fifo_append(state.fifo, key, member, decision_now,
                                        op.threshold, op.timeout_ns));
 #endif
-      occupancy.ready(op.kind, ready_ns);
+      occupancy.ready(op.kind);
       // All members share logical readiness. Physical completion order is free.
-      ETRACE_AT(ready_ns, 70, epoch, task, data, -1, (op_id << 16) | expert);
+      ETRACE_AT(decision_now, 70, epoch, task, data, -1, (op_id << 16) | expert);
 #ifdef NAS_MOE_BRANCH_TRACE
       uint64_t trace_member = experimental_moe_branch_trace_extra(
           token * EXPERIMENTAL_MOE_MEMBER_BRANCHES + branch, members, op_id, expert);
 #if NAS_BATCH_ALL_OPS
       trace_member |= uint64_t(active_rows) << 32;
 #endif
-      ETRACE_AT(ready_ns, 80, epoch, task, data, -1, trace_member);
+      // The branch trace records the physical admission after its predecessor.
+      ETRACE(80, epoch, task, data, -1, trace_member);
 #endif
     }
   }
@@ -320,7 +320,7 @@ __device__ __forceinline__ void experimental_moe_ready(
   nas_probe::membership(0u, membership_begin, nas_probe::clock(), members);
 #endif
 #ifdef NAS_COMPARE_TASK_TIMING
-  compare_async_row_time(op_id, slot, epoch, 0u, ready_ns);
+  compare_async_row_time(op_id, slot, epoch, 0u, decision_now);
 #endif
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
   // This counts logical arrivals in the top-1 cohort, not undispatched rows.
@@ -332,7 +332,7 @@ __device__ __forceinline__ void experimental_moe_ready(
 // ordinary tasks use exactly this function; it contains no block-wide barrier.
 __device__ __forceinline__ void experimental_moe_complete_logical(
     ResidentRuntimeConfig const &config, DataId data, uint32_t epoch,
-    int &next_worker, size_t *worker_positions, NasMoeOccupancy &occupancy
+    unsigned long long decision_now, int &next_worker, size_t *worker_positions, NasMoeOccupancy &occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
     , uint32_t (&ready_count)[EXPERIMENTAL_BATCH_OPERATORS], uint32_t cohort_epoch
 #endif
@@ -352,7 +352,7 @@ __device__ __forceinline__ void experimental_moe_complete_logical(
     require_request_slot_invariant(remaining > 0u);
     if (remaining == 1u) {
       ETRACE(3, epoch, config.data_to_task_id[successor], successor, -1, data);
-      experimental_moe_ready(config, successor, epoch, next_worker,
+      experimental_moe_ready(config, successor, epoch, decision_now, next_worker,
                              worker_positions, occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
                              , ready_count, cohort_epoch
@@ -362,9 +362,9 @@ __device__ __forceinline__ void experimental_moe_complete_logical(
   }
 }
 
-__device__ __forceinline__ bool experimental_moe_dispatch(
-    ResidentRuntimeConfig const &config, int &next_worker,
-    size_t *worker_positions, NasMoeOccupancy &occupancy
+__device__ __forceinline__ int experimental_moe_prepare_batch(
+    ResidentRuntimeConfig const &config, unsigned long long decision_now,
+    int worker, NasMoeOccupancy &occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS
     , uint32_t &open_ops, uint32_t cohort_epoch
 #endif
@@ -391,7 +391,7 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
     nas_probe::dispatch_stage(nas_probe::NO_DESCRIPTOR, nas_probe::LOOKUP,
                               dispatch_begin, lookup_end);
 #endif
-    return false;
+    return -1;
   }
 
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
@@ -401,7 +401,6 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   require_request_slot_invariant(experimental_moe_latch_all_rows(
       state.pending, state.operators, cohort_epoch, open_ops));
 #endif
-  unsigned long long now = experimental_moe_now();
   uint32_t eligible_ops = ~0u;
 #ifdef NAS_INVESTIGATE_ALL_ROWS
   eligible_ops = open_ops;
@@ -414,13 +413,13 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
 #endif
 #if NAS_SELECTOR_FIFO
   auto selected = experimental_moe_select_fifo(
-      state.pending, state.operators, state.fifo, now, eligible_ops, timing);
+      state.pending, state.operators, state.fifo, decision_now, eligible_ops, timing);
 #elif NAS_SELECTOR_HISTOGRAM
   auto selected = experimental_moe_select_histogram(
-      state.pending, state.operators, state.selection, now, eligible_ops, timing);
+      state.pending, state.operators, state.selection, decision_now, eligible_ops, timing);
 #else
   auto selected = experimental_moe_select(
-      state.pending, state.operators, state.selection_seen, now,
+      state.pending, state.operators, state.selection_seen, decision_now,
       eligible_ops, state.early_coalesce != 0u, state.in_flight,
       state.deadline_coalesce != 0u, timing);
 #endif
@@ -441,7 +440,7 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
     nas_probe::dispatch_stage(nas_probe::NO_ELIGIBLE, nas_probe::SELECTION,
                               lookup_end, selection_end);
 #endif
-    return false;
+    return -1;
   }
   auto const &op = state.operators[selected.op_id];
 
@@ -497,7 +496,7 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
                                      batch.members[earlier].token != token ||
                                      batch.members[earlier].branch != branch);
 #ifdef NAS_COMPARE_TASK_TIMING
-    compare_async_row_time(batch.op_id, slot, row.epoch, 1u, now, selected.reason);
+    compare_async_row_time(batch.op_id, slot, row.epoch, 1u, decision_now, selected.reason);
 #endif
     batch.members[j] = {slot, token, branch, row.data_id, row.epoch};
     uint32_t token_row = slot * EXPERIMENTAL_MOE_CHUNK_ROWS + token;
@@ -508,10 +507,9 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
   }
   batch.live = 1u;
   state.in_flight++;
-  int worker = next_worker;
   // Kind 77 is a decision snapshot, not a DataId event: data=group_count,
   // task=op_id, epoch=sequence. Its timestamp is the exact eligibility clock.
-  ETRACE_AT(now, 77, batch.sequence, batch.op_id, selected.group_count,
+  ETRACE_AT(decision_now, 77, batch.sequence, batch.op_id, selected.group_count,
             worker, batch.expert);
   ETRACE(71, batch.sequence, batch.op_id, DATA_INVALID_ID, worker,
          (selected.reason << 16) | batch.count);
@@ -540,47 +538,67 @@ __device__ __forceinline__ bool experimental_moe_dispatch(
 #endif
   occupancy.dispatch(op.kind, batch.count, selected.reason);
 
-  // Runtime validation bounds the entire finite invocation below ring capacity;
-  // no producer can overwrite an unread word. Only this controller enqueues.
-#ifdef NAS_DISPATCH_BREAKDOWN
-  auto descriptor_end = nas_probe::clock();
+#if defined(NAS_DENSE_PROMPT_STATS_ADDRESS) || defined(NAS_SELECTOR_BREAKDOWN)
+  state.prepared_reason[free_batch] = selected.reason;
 #endif
-  // One descriptor goes to one worker. Its sequence distinguishes pool reuse.
-  TaskId work = compute_task_id(batch.sequence, EXPERIMENTAL_MOE_ITEM_TAG | free_batch);
+#ifdef NAS_DISPATCH_BREAKDOWN
+  auto &probe = state.prepared_timing[free_batch];
+  probe.descriptor_end = nas_probe::clock();
+  probe.begin = dispatch_begin;
+  probe.lookup_end = lookup_end;
+  probe.selection_end = selection_end;
+#ifdef NAS_SELECTOR_BREAKDOWN
+  probe.selector = selection_timing;
+  probe.group_count = selected.group_count;
+  probe.membership_begin = membership_begin;
+  probe.membership_end = membership_end;
+#endif
+#endif
+  return free_batch;
+}
+
+__device__ __forceinline__ void experimental_moe_publish_batch(
+    ResidentRuntimeConfig const &config, PreparedDispatch const &prepared,
+    size_t *worker_positions) {
+#ifdef NAS_DISPATCH_BREAKDOWN
+  auto publication_begin = nas_probe::clock();
+#endif
+  auto const &state = *config.experimental_moe;
+  uint32_t index = prepared.descriptor_index;
+  uint32_t worker = prepared.worker;
+  auto const &batch = state.batches[index];
+  // One controller owns these bounded queues. Release makes the descriptor,
+  // including its sequence and captured members, visible to its worker.
+  TaskId work = compute_task_id(batch.sequence, EXPERIMENTAL_MOE_ITEM_TAG | index);
   size_t position = worker_positions[worker]++;
   st_relaxed_gpu_u64(&config.worker_queues[worker][position % config.per_worker_queue_len], work);
   __threadfence();
   ETRACE(76, batch.sequence, batch.op_id, DATA_INVALID_ID, worker, batch.expert);
 #ifdef NAS_LATENCY_DIAGNOSTIC
-  nas_probe::buffer(nas_probe::BATCH_ENQUEUE)[free_batch] = nas_probe::clock();
+  nas_probe::buffer(nas_probe::BATCH_ENQUEUE)[index] = nas_probe::clock();
 #endif
   atom_add_release_gpu_u64(&config.worker_queue_last_ready_task_id[worker], 1);
-  next_worker = (next_worker + 1) % config.num_workers;
 #ifdef NAS_DENSE_PROMPT_STATS_ADDRESS
   // Measurement stores follow normal worker-queue publication.
-  dense_prompt_probe::published(config, batch, selected.reason);
+  dense_prompt_probe::published(config, batch, state.prepared_reason[index]);
 #endif
 #ifdef NAS_DISPATCH_BREAKDOWN
   auto publication_end = nas_probe::clock();
+  auto const &probe = state.prepared_timing[index];
 #ifdef NAS_SELECTOR_BREAKDOWN
-  // As with the enclosing dispatch probe, aggregate stores happen AFTER queue
-  // publication. The new selector adds no fence, atomic, or cross-slot barrier.
-  nas_probe::selector(selection_timing.boundary, selection_timing.groups,
-                      selected.group_count, selected.count, selected.reason, true);
-  nas_probe::membership(1u, membership_begin, membership_end, batch.count);
+  nas_probe::selector(probe.selector.boundary, probe.selector.groups,
+                      probe.group_count, batch.count, state.prepared_reason[index], true);
+  nas_probe::membership(1u, probe.membership_begin, probe.membership_end, batch.count);
 #endif
-  // These aggregate writes are inside the existing outer dispatch scope but
-  // outside the four phases. Report that residual as instrumentation/overhead.
   nas_probe::dispatch_stage(nas_probe::PUBLISHED, nas_probe::LOOKUP,
-                            dispatch_begin, lookup_end);
+                            probe.begin, probe.lookup_end);
   nas_probe::dispatch_stage(nas_probe::PUBLISHED, nas_probe::SELECTION,
-                            lookup_end, selection_end);
+                            probe.lookup_end, probe.selection_end);
   nas_probe::dispatch_stage(nas_probe::PUBLISHED, nas_probe::DESCRIPTOR,
-                            selection_end, descriptor_end);
+                            probe.selection_end, probe.descriptor_end);
   nas_probe::dispatch_stage(nas_probe::PUBLISHED, nas_probe::PUBLICATION,
-                            descriptor_end, publication_end);
+                            publication_begin, publication_end);
 #endif
-  return true;
 }
 
 __device__ __forceinline__ void execute_worker_experimental_moe(
@@ -830,25 +848,20 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
   while (true) {
     NAS_SCHED_TRACE_LOOP();
     bool progress = false;
-    // Bounded polling is deliberate: completions cannot starve restart/control
-    // events, and an empty event queue cannot stop timeout-driven dispatch.
-    // Investigation only: service a bounded completion burst before the next
-    // full pending-table scan. Control and dispatch still run every outer loop.
-    // Default 1 preserves the existing completion/dispatch order.
-#ifndef NAS_INVESTIGATE_COMPLETION_BUDGET
-#define NAS_INVESTIGATE_COMPLETION_BUDGET 1
-#endif
-    static_assert(NAS_INVESTIGATE_COMPLETION_BUDGET >= 1 &&
-                  NAS_INVESTIGATE_COMPLETION_BUDGET <= 64,
-                  "Investigation completion budget must be bounded");
-    for (uint32_t served = 0; served < NAS_INVESTIGATE_COMPLETION_BUDGET; ++served) {
+    // Phase 1. Only the published prefix at entry belongs to this turn.
+    // A worker can publish another completion while we drain that prefix.
     NAS_SCHED_TRACE_BEGIN(poll_completion);
-    bool completion_ready = completion_cursor <
-        experimental_moe_acquire(&config.completion_queue_last_ready_data_id[0]);
+    auto completion_end = experimental_moe_acquire(&config.completion_queue_last_ready_data_id[0]);
+    auto const decision_now = experimental_moe_now();
+#ifdef NAS_INVESTIGATE_COMPLETION_BUDGET
+    // Optional capped drain for measurement comparisons. Normal runs drain the full prefix.
+    static_assert(NAS_INVESTIGATE_COMPLETION_BUDGET > 0 && NAS_INVESTIGATE_COMPLETION_BUDGET <= 64);
+    if (completion_end - completion_cursor > NAS_INVESTIGATE_COMPLETION_BUDGET)
+      completion_end = completion_cursor + NAS_INVESTIGATE_COMPLETION_BUDGET;
+#endif
     NAS_SCHED_TRACE_END(poll_completion, NAS_SCHED_POLL_COMPLETION,
-                       completion_ready, DATA_INVALID_ID, 0, 0);
-    if (!completion_ready) break;
-    if (completion_ready) {
+                        completion_cursor < completion_end, DATA_INVALID_ID, 0, 0);
+    while (completion_cursor < completion_end) {
       NAS_SCHED_TRACE_BEGIN(handle_completion);
       CompletionItem item = ld_relaxed_gpu_u64(&config.completion_queues[0]
           [completion_cursor++ % config.per_completion_queue_len]);
@@ -899,7 +912,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
                  member.data_id, -1, extra);
 #endif
           NAS_SCHED_TRACE_BEGIN(complete_logical);
-          experimental_moe_complete_logical(config, member.data_id, member.epoch,
+          experimental_moe_complete_logical(config, member.data_id, member.epoch, decision_now,
                                             next_worker, worker_positions, occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
                                             , lockstep.ready_count, lockstep.epoch
@@ -922,7 +935,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
       } else {
         NAS_SCHED_TRACE_BEGIN(complete_logical);
         experimental_moe_complete_logical(config, get_completion_data_id(item),
-            get_completion_iteration_num(item), next_worker, worker_positions, occupancy
+            get_completion_iteration_num(item), decision_now, next_worker, worker_positions, occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
             , lockstep.ready_count, lockstep.epoch
 #endif
@@ -941,13 +954,30 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
                          batch_completion ? get_completion_iteration_num(item) : 0);
       progress = true;
     }
-    } // Bounded completion burst.
-    NAS_SCHED_TRACE_BEGIN(poll_control);
-    bool control_ready = event_cursor <
-        experimental_moe_acquire(&config.sched_queue_last_ready_event_id[0]);
-    NAS_SCHED_TRACE_END(poll_control, NAS_SCHED_POLL_CONTROL,
-                       control_ready, DATA_INVALID_ID, 0, 0);
-    if (control_ready) {
+    // A completion can post a restart, which can post a root-dispatch event.
+    // Consume those controls before selecting any bins.
+#if defined(MODE_ONLINE_PINNED)
+    bool online_polled = false;
+#endif
+    for (;;) {
+      NAS_SCHED_TRACE_BEGIN(poll_control);
+      bool control_ready = event_cursor <
+          experimental_moe_acquire(&config.sched_queue_last_ready_event_id[0]);
+      NAS_SCHED_TRACE_END(poll_control, NAS_SCHED_POLL_CONTROL,
+                          control_ready, DATA_INVALID_ID, 0, 0);
+      if (!control_ready) {
+#if defined(MODE_ONLINE_PINNED)
+        // Poll once even if every slot is idle. Admission may post new controls.
+        if (!online_polled) {
+          online_polled = true;
+          if (poll_online_requests(config, online_stopping)) {
+            progress = true;
+            continue;
+          }
+        }
+#endif
+        break;
+      }
       NAS_SCHED_TRACE_BEGIN(handle_control);
       EventId event = ld_relaxed_gpu_u64(&config.sched_queues[0]
           [event_cursor++ % config.per_sched_queue_len]);
@@ -983,7 +1013,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
       require_request_slot_invariant(handle_slot_restart_event(
           config, event, 0, 0, config.num_workers, worker_positions
 #if NAS_BATCH_ALL_OPS
-          , &occupancy
+          , &occupancy, decision_now
 #endif
           ));
 #endif
@@ -1000,25 +1030,36 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
                          event, event >> 32, 0);
       progress = true;
     }
-#if defined(MODE_ONLINE_PINNED)
-    // Poll even when all slots are idle. A late host arrival must wake this
-    // same invocation without a global END/reset or a second kernel launch.
-    progress = poll_online_requests(config, online_stopping) || progress;
-#endif
-    // Include unsuccessful scans: they consume scheduler time too.
-    NAS_SCHED_TRACE_BEGIN(dispatch);
-    bool dispatched = experimental_moe_dispatch(config, next_worker,
-                                                worker_positions, occupancy
+
+    // Phase 2. Reserve each winner in the real pool. Only this controller can
+    // retire descriptors, so even a fast worker cannot free one mid-decision.
+    auto &state = *config.experimental_moe;
+    uint32_t prepared_count = 0;
+    for (;;) {
+      NAS_SCHED_TRACE_BEGIN(dispatch);
+      int index = experimental_moe_prepare_batch(config, decision_now, next_worker, occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS
-                                                , lockstep.open_ops, lockstep.epoch
+                                                 , lockstep.open_ops, lockstep.epoch
 #endif
 #ifdef NAS_INVESTIGATE_ALL_ROWS_COUNTER
-                                                , lockstep.ready_count
+                                                 , lockstep.ready_count
 #endif
-                                                );
-    NAS_SCHED_TRACE_END(dispatch, NAS_SCHED_DISPATCH, dispatched, DATA_INVALID_ID, 0,
-                       dispatched ? config.experimental_moe->next_sequence : 0);
-    progress = dispatched || progress;
+                                                 );
+      NAS_SCHED_PREPARE_END(dispatch, index, state);
+      if (index < 0) break;
+      state.prepared_dispatches[prepared_count++] = {
+          static_cast<uint32_t>(index), static_cast<uint32_t>(next_worker)};
+      next_worker = (next_worker + 1) % config.num_workers;
+    }
+
+    // Phase 3. Publish in selection order. A worker may receive several items.
+    for (uint32_t i = 0; i < prepared_count; ++i) {
+      auto const &entry = state.prepared_dispatches[i];
+      NAS_SCHED_TRACE_BEGIN(publication);
+      experimental_moe_publish_batch(config, entry, worker_positions);
+      NAS_SCHED_PUBLISH_END(publication, entry, state);
+    }
+    progress = progress || prepared_count != 0;
     if (!progress) {
       NAS_SCHED_TRACE_BEGIN(backoff);
       __nanosleep(10);

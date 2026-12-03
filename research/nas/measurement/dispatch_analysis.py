@@ -38,5 +38,6 @@ def analyze_dispatch(raw, scheduler):
         success_fraction=successes/attempts if attempts else None,
         outcomes=dict(zip(OUTCOMES, lookup_counts)), outer_seconds=outer_seconds,
         phase_seconds=phase_seconds, outer_minus_phases_seconds=outer_seconds-phase_seconds,
-        note='Four contiguous phases exclude their final aggregate writes. The outer dispatch scope '
-             'includes those writes, timer overhead, and function entry/exit. No phase waits for GEMM completion.')
+        note='Successful outer dispatch time sums the preparation and publication intervals '
+             'for each descriptor. The four phase timers exclude their final aggregate writes '
+             'and the intervening work on other descriptors.')

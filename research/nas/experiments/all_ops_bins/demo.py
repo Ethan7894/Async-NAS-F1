@@ -109,7 +109,7 @@ def compilation(args, output, trace, queue_size):
             f'-DNAS_ATTENTION_KV_HEADS={KV_HEADS}', f'-DNAS_MOE_POOL={args.descriptors}',
             '-DNAS_SELECTOR_HISTOGRAM=0', '-DNAS_SELECTOR_FIFO=1',
             '-DNAS_FIFO_CACHE_OLDEST=1', '-DNAS_FIFO_SKIP_STATIC_CHECKS=1',
-            '-DNAS_FIFO_HOT_RECORDS=1', '-DNAS_INVESTIGATE_COMPLETION_BUDGET=16',
+            '-DNAS_FIFO_HOT_RECORDS=1',
             f'-DNAS_MOE_WORKER_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={1 << (2 * args.requests * 64 + 3).bit_length()}']

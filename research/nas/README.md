@@ -96,7 +96,8 @@ sbatch research/nas/measurement/run.sbatch
 ```
 
 The launcher requests one GPU for 35 minutes, with 16 workers and one scheduler.
-It drains at most 16 available completions per loop. The workload uses 16 slots,
+Each decision drains the published completion prefix and reserves all eligible
+batches that fit before publishing them to workers. The workload uses 16 slots,
 64 prompts, 48 layers, top-8, chunk capacity 4, B=8, T=100 us, batch capacity 16,
 and descriptor pool 16. Dense batching and companion policies remain off.
 One checkpoint load is shared across the selected variants. Scheduler probes

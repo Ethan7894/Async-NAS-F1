@@ -141,9 +141,10 @@ struct NasMoeOccupancy {
     }
   }
 
-  __device__ __forceinline__ void ready(uint32_t stage, Counter ready_ns) {
+  __device__ __forceinline__ void ready(uint32_t stage) {
     require_request_slot_invariant(stage < 2u);
-    integrate(ready_ns); // Reuse the timestamp already stored in pending[].
+    // Retirement may already have been observed after the decision timestamp.
+    integrate(nas_moe_occupancy_clock());
     pending[stage]++;
     ready_rows[stage]++;
     validate();
@@ -233,7 +234,7 @@ struct NasMoeOccupancy {
 // and all of these methods compile away, including their timestamp arguments.
 struct NasMoeOccupancy {
   __device__ __forceinline__ NasMoeOccupancy(int, int) {}
-  __device__ __forceinline__ void ready(uint32_t, unsigned long long) {}
+  __device__ __forceinline__ void ready(uint32_t) {}
   __device__ __forceinline__ void dispatch(uint32_t, uint32_t, uint32_t) {}
   __device__ __forceinline__ void retire(uint32_t, uint32_t) {}
   __device__ __forceinline__ void control(uint32_t, uint32_t, bool) {}

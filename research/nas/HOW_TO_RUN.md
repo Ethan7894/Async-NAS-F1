@@ -91,6 +91,35 @@ readable. The command prints the reference dispatches and saves them in
 in epoch 1 with token index 0 and branch 0. The same expected trace is checked with 0, 20,
 and 200 µs of wall time per decision.
 
+### Check the wall-time scheduler on a GH200
+
+Build the scheduler test from the checkout root and run it on one GPU.
+
+```bash
+python3 -B research/nas/tests/run_checks.py --build-wall-time-gpu
+srun --account=bgpd-dtai-gh --partition=ghx4-interactive --gres=gpu:1 \
+  --time=00:05:00 --ntasks=1 timeout 60 research/nas/.build/wall_time_gpu
+```
+
+The controller samples GPU wall time once per decision. It drains completions
+through the published tail, admits roots, then reserves every eligible batch
+that fits in the descriptor pool before publishing the first one. Online host
+polling runs once per turn, including when all slots are idle. For a capped
+diagnostic comparison, `measurement/measure.py --completion-budget 16` limits
+the prefix to 16 completions. The default processes the entire published prefix.
+
+To inspect a traced graph run, pass its output directory to the checker.
+It uses record order to verify that every batch was reserved before the first
+worker enqueue in each decision.
+
+```bash
+python3 -B research/nas/tests/verify_wall_time_trace.py "$NAS_RUN"
+```
+
+The optional scheduler timeline uses schema 2. Kind 6 times one preparation
+attempt and kind 8 times one publication. The aggregate diagnostic still
+counts one dispatch per attempt and charges each success for both intervals.
+
 ### Reproduce the GPU completion race
 
 Build the CPU reference and CUDA replay on the login node. On DeltaAI the
@@ -213,7 +242,7 @@ srun --account=bgpd-dtai-gh --partition=ghx4-interactive --gres=gpu:1 \
   --baseline-outputs "$NAS_BASELINE_OUTPUTS" \
   --packed-weights "$NAS_PACKED_WEIGHTS" \
   --variants control_fifo_hot diagnostic_fifo_hot \
-  --completion-budget 16 --budget-seconds 2000 --output "$NAS_RUN"
+  --budget-seconds 2000 --output "$NAS_RUN"
 ```
 
 Remove the packed-weights argument if no complete cache is available. Do not
@@ -417,7 +446,7 @@ timeout --signal=TERM --kill-after=30s 2640 \
   --baseline-outputs "$NAS_BASELINE_OUTPUTS" --packed-weights "$NAS_PACKED_WEIGHTS" \
   --variants control_fifo_hot diagnostic_fifo_hot \
   --dense-modes none qkv wo both --dense-batch-rows 8 --dense-timeout-us 100 \
-  --completion-budget 16 --budget-seconds 2600 \
+  --budget-seconds 2600 \
   --output "research/nas/results/dense_$(date +%Y%m%d_%H%M%S)"
 ```
 

@@ -61,7 +61,7 @@ def compile_options(out, all_ops_mode=None):
             "-DNAS_MOE_WORKER_QUEUE_LEN=32768", "-DNAS_MOE_COMPLETION_QUEUE_LEN=32768",
             "-DNAS_MOE_SCHED_QUEUE_LEN=8192", "-DNAS_SELECTOR_FIFO=1",
             "-DNAS_FIFO_CACHE_OLDEST=1", "-DNAS_FIFO_SKIP_STATIC_CHECKS=1",
-            "-DNAS_FIFO_HOT_RECORDS=1", "-DNAS_INVESTIGATE_COMPLETION_BUDGET=16"]
+            "-DNAS_FIFO_HOT_RECORDS=1"]
         if all_ops_mode is not None:
             cmd[1:1] = ["-DNAS_BATCH_ALL_OPS=1"]
         save(out / "compile_command_initial.json", cmd)

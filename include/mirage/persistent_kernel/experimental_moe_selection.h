@@ -15,12 +15,6 @@
 
 namespace mirage { namespace runtime {
 
-// Diagnostic boundaries only; no timer or record writes in an uninstrumented
-// invocation. The caller aggregates them AFTER dispatch/queue publication.
-struct ExperimentalMoeSelectionTiming {
-  unsigned long long boundary[5] = {};
-  uint32_t groups = 0u;
-};
 NAS_MOE_SELECTION_INLINE void experimental_moe_selection_stamp(
     ExperimentalMoeSelectionTiming *timing, uint32_t boundary) {
 #if defined(NAS_SELECTOR_BREAKDOWN) && defined(__CUDA_ARCH__)

@@ -69,5 +69,5 @@ srun --ntasks=1 timeout --signal=TERM --kill-after=30s "$TASK_MODEL_TIMEOUT" \
   --baseline-outputs "$NAS_BASELINE_OUTPUTS" \
   "${TASK_LOADING_ARGS[@]}" \
   "${TASK_DENSE_ARGS[@]}" \
-  --variants "${TASK_VARIANTS[@]}" --completion-budget 16 \
+  --variants "${TASK_VARIANTS[@]}" \
   --output "$TASK_OUTPUT/measurement" --budget-seconds "$TASK_MODEL_BUDGET"

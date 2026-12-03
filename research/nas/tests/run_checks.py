@@ -25,9 +25,21 @@ def main():
                        help='build and run just the two-worker CPU timing testbench')
     group.add_argument('--build-virtual-time-gpu', action='store_true',
                        help='write the CPU oracle and build the CUDA boundary replay')
+    group.add_argument('--build-wall-time-gpu', action='store_true',
+                       help='build the real scheduler wall-time boundary test for Hopper')
     args = parser.parse_args()
     output = SESSION / '.build'
     output.mkdir(exist_ok=True)
+    if args.build_wall_time_gpu:
+        includes = [ROOT / 'include', ROOT / 'include/mirage/persistent_kernel',
+                    ROOT / 'deps/cutlass/include', ROOT / 'deps/cutlass/tools/util/include',
+                    ROOT / 'deps/json/include', ROOT / 'demo/context_io']
+        subprocess.run([os.environ.get('NVCC', 'nvcc'), '-std=c++20', '-O2',
+                        '-arch=sm_90a', '--expt-relaxed-constexpr',
+                        *(f'-I{path}' for path in includes),
+                        str(SESSION / 'tests/test_wall_time_gpu.cu'), '-lcuda',
+                        '-o', str(output / 'wall_time_gpu')], check=True)
+        return
     common = ['-I' + str(ROOT / 'include/mirage/persistent_kernel'),
               '-DNAS_SELECTOR_FIFO=1', '-DNAS_SELECTOR_HISTOGRAM=0',
               '-DNAS_MOE_LAYERS=48', '-DNAS_MOE_STATE_SLOTS=16']

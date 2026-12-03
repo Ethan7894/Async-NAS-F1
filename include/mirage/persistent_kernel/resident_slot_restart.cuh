@@ -34,7 +34,7 @@
 // Keep root admission here, so a dispatch control item visits its roots once.
 struct NasMoeOccupancy;
 __device__ __forceinline__ void experimental_moe_ready(
-    ResidentRuntimeConfig const &, DataId, uint32_t, int &, size_t *, NasMoeOccupancy &);
+    ResidentRuntimeConfig const &, DataId, uint32_t, unsigned long long, int &, size_t *, NasMoeOccupancy &);
 #endif
 
 constexpr uint32_t SLOT_CONTROL_TAG = 0x80000000u;
@@ -542,7 +542,7 @@ dispatch_slot(ResidentRuntimeConfig const &config,
                unsigned long long my_last_worker,
                size_t *worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-               , NasMoeOccupancy *occupancy = nullptr
+               , NasMoeOccupancy *occupancy = nullptr, unsigned long long decision_now = 0
 #endif
                ) {
   for (uint32_t i = config.slot_data_offsets[slot];
@@ -580,7 +580,7 @@ dispatch_slot(ResidentRuntimeConfig const &config,
         // Family enablement is immutable. ready() cannot take its ordinary
         // enqueue branch here, so these unused queue arguments are intentional.
         int unused_next_worker = 0;
-        experimental_moe_ready(config, data, epoch, unused_next_worker,
+        experimental_moe_ready(config, data, epoch, decision_now, unused_next_worker,
                                nullptr, *occupancy);
         continue; // Do not also enqueue this same root as an ordinary task.
       }
@@ -601,7 +601,7 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
                           unsigned long long my_last_worker,
                           size_t *worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-               , NasMoeOccupancy *occupancy = nullptr
+               , NasMoeOccupancy *occupancy = nullptr, unsigned long long decision_now = 0
 #endif
                ) {
   if (!slot_restart_enabled(config) || item == 0u) {
@@ -639,7 +639,7 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
     dispatch_slot(config, slot, epoch, my_first_worker, my_last_worker,
                    worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-                   , occupancy
+                   , occupancy, decision_now
 #endif
                    );
   } else {

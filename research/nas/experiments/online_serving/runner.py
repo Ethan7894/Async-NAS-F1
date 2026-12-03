@@ -44,7 +44,7 @@ def compile_options(output, work_capacity, control_capacity, slots=16, descripto
             '-DNAS_MOE_H=2048', '-DNAS_MOE_I=768',
             '-DNAS_SELECTOR_HISTOGRAM=0', '-DNAS_SELECTOR_FIFO=1',
             '-DNAS_FIFO_CACHE_OLDEST=1', '-DNAS_FIFO_SKIP_STATIC_CHECKS=1',
-            '-DNAS_FIFO_HOT_RECORDS=1', '-DNAS_INVESTIGATE_COMPLETION_BUDGET=16',
+            '-DNAS_FIFO_HOT_RECORDS=1',
             f'-DNAS_MOE_WORKER_QUEUE_LEN={work_capacity}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={work_capacity}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={control_capacity}',
@@ -134,7 +134,7 @@ class ResidentModelRunner:
             node=os.uname().nodename, job=os.getenv('SLURM_JOB_ID'), model=manifest['model'],
             revision=manifest['revision'], slots=slots, descriptors=descriptors, workers=16, schedulers=1, chunk_rows=4,
             layers=48, max_requests=max_requests, ring_capacity=ring_capacity, max_sequence_length=64,
-            dense_batching=dense_batching, threshold=8, timeout_us=100, completion_budget=16,
+            dense_batching=dense_batching, threshold=8, timeout_us=100, completion_drain='published_prefix',
             all_ops_mode=all_ops_mode, row_batch_rows=row_batch_rows, row_timeout_us=row_timeout_us,
             task_trace=False, scheduling='unchanged FIFO hot records; oldest eligible bin'))
 

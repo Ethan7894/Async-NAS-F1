@@ -42,7 +42,7 @@ Function names are included because line numbers change during experiments.
 
 | File | Read these parts | Question it answers |
 |---|---|---|
-| [experimental_moe_runtime.cuh](../../include/mirage/persistent_kernel/experimental_moe_runtime.cuh) | `execute_scheduler_experimental_moe`, `experimental_moe_ready`, `experimental_moe_dispatch`, `experimental_moe_complete_logical` | How does ready work become execution and then successor readiness? |
+| [experimental_moe_runtime.cuh](../../include/mirage/persistent_kernel/experimental_moe_runtime.cuh) | `execute_scheduler_experimental_moe`, `experimental_moe_ready`, `experimental_moe_prepare_batch`, `experimental_moe_publish_batch`, `experimental_moe_complete_logical` | How does ready work become execution and then successor readiness? |
 | [experimental_moe_types.h](../../include/mirage/persistent_kernel/experimental_moe_types.h) | `ExperimentalMoePendingSlot`, `ExperimentalMoeMember`, `ExperimentalMoeBatch`, `ExperimentalMoeState` | Who owns each piece of state? |
 | [experimental_moe_fifo.h](../../include/mirage/persistent_kernel/experimental_moe_fifo.h) | `experimental_moe_fifo_append`, `experimental_moe_select_fifo`, `experimental_moe_fifo_commit` | How are members grouped, chosen, and removed? |
 | [resident_slot_restart.cuh](../../include/mirage/persistent_kernel/resident_slot_restart.cuh) | `prepare_prefill_request`, `advance_slot`, `dispatch_slot`, `handle_slot_restart_event` | How does one slot advance without resetting others? |
@@ -91,21 +91,19 @@ prediction is saved but is not fed back through attention before admitting B.
 ## One controller iteration
 
 `execute_scheduler_experimental_moe()` uses lane 0 of one scheduler CTA.
-Simplified, with optional diagnostics omitted:
 
-```text
-consume up to completion messages in completion queue until it is empty
-    ordinary item: complete its DataId at the captured epoch
-    batch item: account for members; complete any logical joins that reach zero
-                retire the physically finished descriptor
-consume at most one control message/event (bootstrap, restart, dispatch, termination)
-attempt to dispatch one eligible batch
-if nothing progressed: short nanosleep
-```
-
- **Each scheduling pass dispatches at most one batch from one bin.** This was the simplest initial
-approach. A proposed follow-up is to dispatch repeatedly until no eligible bin
-or free descriptor remains; that is not the current policy.
+1. Read the completion ring’s published tail once and sample GPU wall time.
+   Handle every completion below that tail, including logical joins and descriptor
+   retirement. Drain the control queue through any restarts and root admissions.
+   In online mode, poll the host once and handle controls from that poll.
+2. Use the sampled time to choose the oldest eligible bin, reserve its descriptor
+   and assign a round-robin worker. Repeat while an eligible bin and a descriptor
+   are available. Each reservation appends a descriptor index and worker to
+   `state.prepared_dispatches`.
+3. Publish those tagged items to worker queues in selection order. A worker can
+   receive several items in one decision. A completion published after the
+   captured tail becomes input to the next decision. An idle turn uses the
+   existing short backoff.
 
 The binned host initializer requires one local scheduler, 1–16 workers, and one GPU. 
 **More than 16 workers or more than one scheduler are currently rejected by
@@ -125,12 +123,12 @@ validation, not just a larger launch parameter.
    `>= T`. The oldest eligible bin wins; equal timestamps use the smaller key.
    The selector takes its oldest `min(count, 16)` members. B is an eligibility
    threshold, not the physical batch capacity.
-4. Dispatching a bin reserves a descriptor. The descriptor
-   captures the member's metadata: DataIds, epochs, slot/token/branch identities, routing, and row
-   maps. It then publishes the them to a worker. If no descriptor are available to be reserved, then we are not able to dispatch. 
-5. The descriptor owns those dispatched members until physical completion is
-   handled. One the dispatched bin finished it's linear task, the descriptor gets returned to the descriptor pool. 
-   
+4. A reserved descriptor holds the selected members’ DataIds, epochs, row maps
+   and routing. Once selection ends, each worker receives one queue word
+   identifying its descriptor.
+5. Handling the worker’s physical completion returns that descriptor to the
+   pool. A slot may still be waiting for members in other descriptors.
+
 ## Slot restart, prefill, and autoregression
 
 ```text

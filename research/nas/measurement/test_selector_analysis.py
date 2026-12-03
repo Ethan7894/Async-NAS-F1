@@ -187,10 +187,15 @@ class DenseMeasurementConfiguration(unittest.TestCase):
             with patch('measure.importlib.import_module', return_value=module):
                 with compile_options(args, output, None, 'control_fifo_hot'):
                     command = module.get_compile_command()
+                args.completion_budget = None
+                with compile_options(args, output, None, 'control_fifo_hot'):
+                    full_prefix = module.get_compile_command()
             self.assertIs(module.get_compile_command, original)
         self.assertIn('-DNAS_SELECTOR_FIFO=1', command)
         self.assertIn('-DNAS_FIFO_HOT_RECORDS=1', command)
-        self.assertIn('-DNAS_INVESTIGATE_COMPLETION_BUDGET=16', command)
+        cap = '-DNAS_INVESTIGATE_COMPLETION_BUDGET=16'
+        self.assertIn(cap, command)
+        self.assertEqual(full_prefix, [flag for flag in command if flag != cap])
         self.assertNotIn('-DNAS_LATENCY_PROBE=1', command)
 
 
