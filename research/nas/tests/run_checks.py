@@ -23,6 +23,8 @@ def main():
     group.add_argument('--compile-gpu', action='store_true')
     group.add_argument('--virtual-time-only', action='store_true',
                        help='build and run just the two-worker CPU timing testbench')
+    group.add_argument('--build-virtual-time-gpu', action='store_true',
+                       help='write the CPU oracle and build the CUDA boundary replay')
     args = parser.parse_args()
     output = SESSION / '.build'
     output.mkdir(exist_ok=True)
@@ -41,6 +43,14 @@ def main():
     print(trace, end='', flush=True)
     if args.virtual_time_only:
         return
+    if args.build_virtual_time_gpu or args.compile_gpu:
+        subprocess.run([os.environ.get('NVCC', 'nvcc'), '-std=c++17', '-O2',
+                        '-arch=sm_90a', *common, '-DNAS_FIFO_CACHE_OLDEST=1',
+                        '-DNAS_FIFO_SKIP_STATIC_CHECKS=1', '-DNAS_FIFO_HOT_RECORDS=1',
+                        str(SESSION / 'tests/test_virtual_time_gpu.cu'), '-o',
+                        str(output / 'virtual_time_gpu')], check=True)
+        if args.build_virtual_time_gpu:
+            return
     source = str(SESSION / 'tests/test_fifo.cc')
     for p, r in ((1, 1), (4, 8)):
         expected_digest = None

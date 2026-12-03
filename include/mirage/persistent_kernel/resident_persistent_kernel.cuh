@@ -19,6 +19,7 @@
 #include "resident_tma.cuh"
 #endif
 #include "mpk_atoms.cuh"
+#include "resident_completion_ring.cuh"
 #include "resident_runtime_header.h"
 
 // Resident preparation currently owns one full-attention KV metadata group.
@@ -1017,21 +1018,12 @@ publish_completion_item(ResidentRuntimeConfig const &config,
                         int completion_queue_id,
                         DataId data_id,
                         uint32_t iteration_num) {
-  // Publish the worker's captured epoch with the DataId. Queue reservation,
-  // payload fencing and ordered ready-tail publication keep their ordering.
-  unsigned long long int next_pos =
-      atomicAdd(&config.completion_queue_next_free_data_id[completion_queue_id],
-                1ull);
-  st_relaxed_gpu_u64(
-      &config.completion_queues[completion_queue_id]
-                               [next_pos % config.per_completion_queue_len],
-      make_completion_item(iteration_num, data_id));
-  __threadfence();
-  while (atomicCAS(&config.completion_queue_last_ready_data_id
-                                [completion_queue_id],
-                   next_pos,
-                   next_pos + 1) != next_pos) {
-  }
+  ResidentCompletionRing ring{
+      config.completion_queues[completion_queue_id],
+      &config.completion_queue_next_free_data_id[completion_queue_id],
+      &config.completion_queue_last_ready_data_id[completion_queue_id],
+      config.per_completion_queue_len};
+  ring.push(make_completion_item(iteration_num, data_id));
 }
 
 __device__ __forceinline__ void

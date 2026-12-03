@@ -91,6 +91,48 @@ readable. The command prints the reference dispatches and saves them in
 in epoch 1 with token index 0 and branch 0. The same expected trace is checked with 0, 20,
 and 200 µs of wall time per decision.
 
+### Reproduce the GPU completion race
+
+Build the CPU reference and CUDA replay on the login node. On DeltaAI the
+following command runs the replay on one GH200. Run it from the checkout root.
+
+```bash
+python3 -B research/nas/tests/run_checks.py --build-virtual-time-gpu
+mkdir -p research/nas/results
+run_dir=$(mktemp -d research/nas/results/virtual-time.XXXXXX)
+cp research/nas/.build/virtual_time_trace.txt "$run_dir/cpu.log"
+srun --account=bgpd-dtai-gh --partition=ghx4-interactive --gres=gpu:1 \
+  --time=00:05:00 --ntasks=1 --cpus-per-task=2 --mem=4G \
+  timeout --kill-after=5s 90s research/nas/.build/virtual_time_gpu > "$run_dir/gpu.log"
+python3 -B research/nas/tests/verify_virtual_time_gpu.py "$run_dir/cpu.log" "$run_dir/gpu.log"
+```
+
+The scripted replay uses one controller CTA, two worker CTAs, the resident
+completion ring, and the FIFO selector. A waits for expert 7 until 100 µs.
+With B due at 100 µs, the test holds its worker before ring reservation or
+after the payload write. The worker may continue only after the controller
+has seen the due target and an unreadable ring. A third case makes B readable
+immediately. A fourth gives B a finish time of 101 µs. The verifier compares
+each GPU dispatch, in order, against the CPU trace.
+
+The separate live-clock test executes fixed integer arithmetic on a worker
+CTA. In one case it starts during a decision. In another, the controller
+freezes the clock halfway through the work. The worker registers its measured
+finish target and waits for virtual time to reach it. A second decision lasts
+long enough to repay the outstanding time on a running clock. Its actual
+completion ring must stay empty throughout that pause. The partial-overlap
+workload includes a midpoint handshake to force this ordering.
+
+In the GPU log, `TRACE` gives trial, injected delay (µs), case, and the CPU
+trace columns from sequence onward. `BOUNDARY` gives trial, delay, case, the
+reserved and ready tails, the number due, and whether phase 1 waited for a
+writer. The `LIVE` times following trial, delay and overlap are virtual start,
+measured service, target finish, virtual time after work, virtual time at the
+start and end of the second pause, its wall duration, virtual time immediately
+before publication, virtual time after the controller acquires completion,
+and wall time from start to publication. These times are in nanoseconds.
+This replay uses synthetic payloads.
+
 ```bash
 "$NAS_PYTHON" -B research/nas/tests/run_checks.py
 "$NAS_PYTHON" -B research/nas/measurement/measure.py --help
