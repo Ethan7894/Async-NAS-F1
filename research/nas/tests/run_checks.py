@@ -19,13 +19,28 @@ OPTIONS = {'baseline': (0, 0), 'cached': (1, 0),
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compile-gpu', action='store_true')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--compile-gpu', action='store_true')
+    group.add_argument('--virtual-time-only', action='store_true',
+                       help='build and run just the two-worker CPU timing testbench')
     args = parser.parse_args()
     output = SESSION / '.build'
     output.mkdir(exist_ok=True)
     common = ['-I' + str(ROOT / 'include/mirage/persistent_kernel'),
               '-DNAS_SELECTOR_FIFO=1', '-DNAS_SELECTOR_HISTOGRAM=0',
               '-DNAS_MOE_LAYERS=48', '-DNAS_MOE_STATE_SLOTS=16']
+    compiler = [os.environ.get('CXX', 'g++'), '-std=c++17', '-O2',
+                '-Wall', '-Wextra', '-pedantic', *common]
+    virtual_time = output / 'virtual_time'
+    subprocess.run([*compiler, '-DNAS_FIFO_CACHE_OLDEST=1', '-DNAS_FIFO_SKIP_STATIC_CHECKS=1',
+                    '-DNAS_FIFO_HOT_RECORDS=1', str(SESSION / 'tests/test_virtual_time.cc'),
+                    '-o', str(virtual_time)], check=True)
+    trace = subprocess.run([str(virtual_time)], check=True, stdout=subprocess.PIPE,
+                           universal_newlines=True).stdout
+    (output / 'virtual_time_trace.txt').write_text(trace)
+    print(trace, end='', flush=True)
+    if args.virtual_time_only:
+        return
     source = str(SESSION / 'tests/test_fifo.cc')
     for p, r in ((1, 1), (4, 8)):
         expected_digest = None
@@ -35,9 +50,7 @@ def main():
                      f'-DNAS_FIFO_SKIP_STATIC_CHECKS={skip}',
                      f'-DNAS_FIFO_HOT_RECORDS={int(name == "hot")}']
             binary = output / f'fifo_p{p}_r{r}_{name}'
-            subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-O2',
-                            '-Wall', '-Wextra', '-pedantic', *common, *flags,
-                            source, '-o', str(binary)], check=True)
+            subprocess.run([*compiler, *flags, source, '-o', str(binary)], check=True)
             replay = subprocess.run([str(binary)], check=True, text=True,
                                     capture_output=True)
             print(name, replay.stdout.strip(), flush=True)

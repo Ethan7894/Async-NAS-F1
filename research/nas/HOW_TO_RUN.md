@@ -78,6 +78,19 @@ must also match the node's CPU architecture and Python ABI.
 
 ## 2. Quick checks without a model run
 
+To run just the virtual-time CPU testbench, use Python 3 and a C++17 compiler from the repository root.
+
+```bash
+python3 -B research/nas/tests/run_checks.py --virtual-time-only
+```
+
+The testbench uses the production FIFO selector, two simulated workers, and fixed task durations.
+It separately models when a worker records its virtual finish and when its completion becomes
+readable. The command prints the reference dispatches and saves them in
+`research/nas/.build/virtual_time_trace.txt`. Times are in nanoseconds. Each member is one slot
+in epoch 1 with token index 0 and branch 0. The same expected trace is checked with 0, 20,
+and 200 µs of wall time per decision.
+
 ```bash
 "$NAS_PYTHON" -B research/nas/tests/run_checks.py
 "$NAS_PYTHON" -B research/nas/measurement/measure.py --help
