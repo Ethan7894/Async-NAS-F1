@@ -959,7 +959,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
 #if defined(MODE_ONLINE_PINNED)
     bool online_polled = false;
 #endif
-    for (;;) {
+    while (true) {
       NAS_SCHED_TRACE_BEGIN(poll_control);
       bool control_ready = event_cursor <
           experimental_moe_acquire(&config.sched_queue_last_ready_event_id[0]);
@@ -1035,7 +1035,7 @@ __device__ __forceinline__ void execute_scheduler_experimental_moe(
     // retire descriptors, so even a fast worker cannot free one mid-decision.
     auto &state = *config.experimental_moe;
     uint32_t prepared_count = 0;
-    for (;;) {
+    while (true) {
       NAS_SCHED_TRACE_BEGIN(dispatch);
       int index = experimental_moe_prepare_batch(config, decision_now, next_worker, occupancy
 #ifdef NAS_INVESTIGATE_ALL_ROWS
