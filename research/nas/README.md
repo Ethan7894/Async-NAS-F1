@@ -10,6 +10,11 @@ For the Patch 3C architecture walkthrough, open the
 The presentation uses a later FIFO cleanup with build options fixed for reading.
 The runnable headers are in [include/mirage/persistent_kernel](../../include/mirage/persistent_kernel).
 
+The [GH200 scheduler results](archive/gh200-lockstep-20270101/README.md) compare
+independent slot progress, lockstep groups and cooperation across schedulers.
+The archive includes trial data and separates the effects of prompt capacity
+and scheduler cooperation in the native MPK comparison.
+
 The runtime/compiler live at the repository root. This directory collects the
 small programs that previously lived beside isolated `checkout/` copies:
 
