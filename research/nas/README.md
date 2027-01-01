@@ -4,6 +4,12 @@ Start with the [reviewer guide](REVIEWER_GUIDE.md) for the changes from original
 resident NAS, or [How to run asynchronous binned MPK](HOW_TO_RUN.md) for setup,
 full-model commands, result interpretation, and the separate dense/online paths.
 
+For the Patch 3C architecture walkthrough, open the
+[presentation](presistent_stripped_presentation/README.md) or the
+[clickable source map](presistent_stripped_presentation/REVIEW.md).
+The presentation uses a later FIFO cleanup with build options fixed for reading.
+The runnable headers are in [include/mirage/persistent_kernel](../../include/mirage/persistent_kernel).
+
 The runtime/compiler live at the repository root. This directory collects the
 small programs that previously lived beside isolated `checkout/` copies:
 

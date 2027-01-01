@@ -1,0 +1,21 @@
+{
+  "H": 512,
+  "I": 128,
+  "P": 4,
+  "decision_delay_us": 0,
+  "descriptors": 16,
+  "job": "3883197",
+  "kv_heads": 4,
+  "layers": 2,
+  "mode": "all",
+  "projection_threshold": 2,
+  "projection_timeout_us": 100,
+  "q_per_kv": 4,
+  "requests": 32,
+  "row_threshold": 1,
+  "row_timeout_us": 0,
+  "slots": 16,
+  "top_k": 2,
+  "virtual_time": true,
+  "workers": 16
+}

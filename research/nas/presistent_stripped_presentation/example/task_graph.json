@@ -1,0 +1,1509 @@
+{
+  "all_data": [
+    {
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -65536,
+      "initial_predecessor_count": 0,
+      "inputs": [
+        {
+          "base_ptr": "logits",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 0,
+          "strides": [
+            2,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 0,
+      "request_id": 0,
+      "resident_task_id": 0,
+      "task_offset": -65536,
+      "trigger_event": 2
+    },
+    {
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -65535,
+      "initial_predecessor_count": 0,
+      "inputs": [
+        {
+          "base_ptr": "logits",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 8,
+          "strides": [
+            2,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 0,
+      "request_id": 1,
+      "resident_task_id": 0,
+      "task_offset": -65535,
+      "trigger_event": 3
+    },
+    {
+      "dependent_event": 2,
+      "expert_offset": -1,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "x",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w13",
+          "data_type": 941,
+          "dims": [
+            128,
+            256,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            32768,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 0,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 1,
+      "request_id": -1,
+      "resident_task_id": 1,
+      "task_offset": -1,
+      "trigger_event": 4
+    },
+    {
+      "dependent_event": 3,
+      "expert_offset": -1,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "x",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w13",
+          "data_type": 941,
+          "dims": [
+            128,
+            256,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            32768,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 1024,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 1,
+      "request_id": -1,
+      "resident_task_id": 1,
+      "task_offset": -1,
+      "trigger_event": 5
+    },
+    {
+      "dependent_event": 4,
+      "expert_offset": -65536,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 0,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 2,
+      "request_id": 0,
+      "resident_task_id": 2,
+      "task_offset": -65536,
+      "trigger_event": 6
+    },
+    {
+      "dependent_event": 5,
+      "expert_offset": -65535,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 1024,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 2,
+      "request_id": 1,
+      "resident_task_id": 2,
+      "task_offset": -65535,
+      "trigger_event": 7
+    },
+    {
+      "dependent_event": 6,
+      "expert_offset": -1,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w2",
+          "data_type": 941,
+          "dims": [
+            128,
+            128,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            16384,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 3,
+      "request_id": -1,
+      "resident_task_id": 3,
+      "task_offset": -1,
+      "trigger_event": 8
+    },
+    {
+      "dependent_event": 7,
+      "expert_offset": -1,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w2",
+          "data_type": 941,
+          "dims": [
+            128,
+            128,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            16384,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 3,
+      "request_id": -1,
+      "resident_task_id": 3,
+      "task_offset": -1,
+      "trigger_event": 9
+    },
+    {
+      "dependent_event": 8,
+      "expert_offset": -65536,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 0,
+          "strides": [
+            2,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "y",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 4,
+      "request_id": 0,
+      "resident_task_id": 4,
+      "task_offset": -65536,
+      "trigger_event": 10
+    },
+    {
+      "dependent_event": 9,
+      "expert_offset": -65535,
+      "initial_predecessor_count": 1,
+      "inputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 8,
+          "strides": [
+            2,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "y",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 4,
+      "request_id": 1,
+      "resident_task_id": 4,
+      "task_offset": -65535,
+      "trigger_event": 10
+    }
+  ],
+  "all_events": [
+    {
+      "event_type": 911,
+      "first_task_id": 0,
+      "last_task_id": 0,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 903,
+      "first_task_id": 2,
+      "last_task_id": 12,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 4,
+      "last_task_id": 5,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 5,
+      "last_task_id": 6,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 6,
+      "last_task_id": 7,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 7,
+      "last_task_id": 8,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 8,
+      "last_task_id": 9,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 9,
+      "last_task_id": 10,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 10,
+      "last_task_id": 11,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 900,
+      "first_task_id": 11,
+      "last_task_id": 12,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 910,
+      "first_task_id": 0,
+      "last_task_id": 0,
+      "num_triggers": 2
+    }
+  ],
+  "all_tasks": [
+    {
+      "data_id": 4294967295,
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -1,
+      "inputs": null,
+      "kv_idx": -1,
+      "merge_task_offset": -1,
+      "outputs": null,
+      "profiler_group_id": 4294967295,
+      "request_id": -1,
+      "resident_task_id": 4294967295,
+      "task_offset": -1,
+      "task_type": 0,
+      "trigger_event": 9223372036854775806,
+      "variant_id": 0
+    },
+    {
+      "data_id": 4294967295,
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -1,
+      "inputs": null,
+      "kv_idx": -1,
+      "merge_task_offset": -1,
+      "outputs": null,
+      "profiler_group_id": 0,
+      "request_id": -1,
+      "resident_task_id": 4294967295,
+      "task_offset": -1,
+      "task_type": 10,
+      "trigger_event": 1,
+      "variant_id": 0
+    },
+    {
+      "data_id": 0,
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -65536,
+      "inputs": [
+        {
+          "base_ptr": "logits",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 0,
+          "strides": [
+            2,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 1,
+      "request_id": 0,
+      "resident_task_id": 0,
+      "task_offset": -65536,
+      "task_type": 124,
+      "trigger_event": 2,
+      "variant_id": 0
+    },
+    {
+      "data_id": 1,
+      "dependent_event": 9223372036854775806,
+      "expert_offset": -65535,
+      "inputs": [
+        {
+          "base_ptr": "logits",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 8,
+          "strides": [
+            2,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 2,
+      "request_id": 1,
+      "resident_task_id": 0,
+      "task_offset": -65535,
+      "task_type": 124,
+      "trigger_event": 3,
+      "variant_id": 0
+    },
+    {
+      "data_id": 2,
+      "dependent_event": 2,
+      "expert_offset": -1,
+      "inputs": [
+        {
+          "base_ptr": "x",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w13",
+          "data_type": 941,
+          "dims": [
+            128,
+            256,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            32768,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 0,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 3,
+      "request_id": -1,
+      "resident_task_id": 1,
+      "task_offset": -1,
+      "task_type": 125,
+      "trigger_event": 4,
+      "variant_id": 0
+    },
+    {
+      "data_id": 3,
+      "dependent_event": 3,
+      "expert_offset": -1,
+      "inputs": [
+        {
+          "base_ptr": "x",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w13",
+          "data_type": 941,
+          "dims": [
+            128,
+            256,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            32768,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 1024,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 4,
+      "request_id": -1,
+      "resident_task_id": 1,
+      "task_offset": -1,
+      "task_type": 125,
+      "trigger_event": 5,
+      "variant_id": 0
+    },
+    {
+      "data_id": 4,
+      "dependent_event": 4,
+      "expert_offset": -65536,
+      "inputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 0,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 5,
+      "request_id": 0,
+      "resident_task_id": 2,
+      "task_offset": -65536,
+      "task_type": 118,
+      "trigger_event": 6,
+      "variant_id": 0
+    },
+    {
+      "data_id": 5,
+      "dependent_event": 5,
+      "expert_offset": -65535,
+      "inputs": [
+        {
+          "base_ptr": "gate_up",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            256
+          ],
+          "offset": 1024,
+          "strides": [
+            512,
+            256,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 6,
+      "request_id": 1,
+      "resident_task_id": 2,
+      "task_offset": -65535,
+      "task_type": 118,
+      "trigger_event": 7,
+      "variant_id": 0
+    },
+    {
+      "data_id": 6,
+      "dependent_event": 6,
+      "expert_offset": -1,
+      "inputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w2",
+          "data_type": 941,
+          "dims": [
+            128,
+            128,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            16384,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 7,
+      "request_id": -1,
+      "resident_task_id": 3,
+      "task_offset": -1,
+      "task_type": 126,
+      "trigger_event": 8,
+      "variant_id": 0
+    },
+    {
+      "data_id": 7,
+      "dependent_event": 7,
+      "expert_offset": -1,
+      "inputs": [
+        {
+          "base_ptr": "act",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "w2",
+          "data_type": 941,
+          "dims": [
+            128,
+            128,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            16384,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "ranks",
+          "data_type": 955,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 8,
+      "request_id": -1,
+      "resident_task_id": 3,
+      "task_offset": -1,
+      "task_type": 126,
+      "trigger_event": 9,
+      "variant_id": 0
+    },
+    {
+      "data_id": 8,
+      "dependent_event": 8,
+      "expert_offset": -65536,
+      "inputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 0,
+          "strides": [
+            2,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "y",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 0,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 9,
+      "request_id": 0,
+      "resident_task_id": 4,
+      "task_offset": -65536,
+      "task_type": 127,
+      "trigger_event": 10,
+      "variant_id": 0
+    },
+    {
+      "data_id": 9,
+      "dependent_event": 9,
+      "expert_offset": -65535,
+      "inputs": [
+        {
+          "base_ptr": "down",
+          "data_type": 941,
+          "dims": [
+            1,
+            2,
+            128
+          ],
+          "offset": 512,
+          "strides": [
+            256,
+            128,
+            1
+          ]
+        },
+        {
+          "base_ptr": "probs",
+          "data_type": 950,
+          "dims": [
+            1,
+            2
+          ],
+          "offset": 8,
+          "strides": [
+            2,
+            1
+          ]
+        }
+      ],
+      "kv_idx": 65535,
+      "merge_task_offset": -1,
+      "outputs": [
+        {
+          "base_ptr": "y",
+          "data_type": 941,
+          "dims": [
+            1,
+            128
+          ],
+          "offset": 256,
+          "strides": [
+            128,
+            1
+          ]
+        }
+      ],
+      "profiler_group_id": 10,
+      "request_id": 1,
+      "resident_task_id": 4,
+      "task_offset": -65535,
+      "task_type": 127,
+      "trigger_event": 10,
+      "variant_id": 0
+    }
+  ],
+  "control_events": [
+    {
+      "event_type": 911,
+      "first_task_id": 0,
+      "last_task_id": 0,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 903,
+      "first_task_id": 2,
+      "last_task_id": 12,
+      "num_triggers": 1
+    },
+    {
+      "event_type": 910,
+      "first_task_id": 0,
+      "last_task_id": 0,
+      "num_triggers": 2
+    }
+  ],
+  "data_edges": [
+    {
+      "dst_data_id": 2,
+      "src_data_id": 0
+    },
+    {
+      "dst_data_id": 3,
+      "src_data_id": 1
+    },
+    {
+      "dst_data_id": 4,
+      "src_data_id": 2
+    },
+    {
+      "dst_data_id": 5,
+      "src_data_id": 3
+    },
+    {
+      "dst_data_id": 6,
+      "src_data_id": 4
+    },
+    {
+      "dst_data_id": 7,
+      "src_data_id": 5
+    },
+    {
+      "dst_data_id": 8,
+      "src_data_id": 6
+    },
+    {
+      "dst_data_id": 9,
+      "src_data_id": 7
+    }
+  ],
+  "data_slot_ids": [
+    0,
+    1,
+    0,
+    1,
+    0,
+    1,
+    0,
+    1,
+    0,
+    1
+  ],
+  "first_data_ids": [
+    0,
+    1
+  ],
+  "first_tasks": [
+    2,
+    3
+  ],
+  "num_request_slots": 2,
+  "request_slot_metadata_version": 1,
+  "request_slots": [
+    {
+      "data_ids": [
+        0,
+        2,
+        4,
+        6,
+        8
+      ],
+      "first_data_ids": [
+        0
+      ],
+      "num_terminal_data": 1,
+      "slot_id": 0,
+      "terminal_data_ids": [
+        8
+      ]
+    },
+    {
+      "data_ids": [
+        1,
+        3,
+        5,
+        7,
+        9
+      ],
+      "first_data_ids": [
+        1
+      ],
+      "num_terminal_data": 1,
+      "slot_id": 1,
+      "terminal_data_ids": [
+        9
+      ]
+    }
+  ],
+  "resident_execution_mode": 0,
+  "resident_tasks": [
+    {
+      "execution_kind": 0,
+      "max_parallelism": 2,
+      "num_inputs": 1,
+      "num_outputs": 2,
+      "profiler_group_id": 0,
+      "task_type": 124,
+      "total_data_count": 2,
+      "variant_id": 0
+    },
+    {
+      "execution_kind": 0,
+      "max_parallelism": 2,
+      "num_inputs": 3,
+      "num_outputs": 1,
+      "profiler_group_id": 1,
+      "task_type": 125,
+      "total_data_count": 2,
+      "variant_id": 0
+    },
+    {
+      "execution_kind": 0,
+      "max_parallelism": 2,
+      "num_inputs": 1,
+      "num_outputs": 1,
+      "profiler_group_id": 2,
+      "task_type": 118,
+      "total_data_count": 2,
+      "variant_id": 0
+    },
+    {
+      "execution_kind": 0,
+      "max_parallelism": 2,
+      "num_inputs": 3,
+      "num_outputs": 1,
+      "profiler_group_id": 3,
+      "task_type": 126,
+      "total_data_count": 2,
+      "variant_id": 0
+    },
+    {
+      "execution_kind": 0,
+      "max_parallelism": 2,
+      "num_inputs": 2,
+      "num_outputs": 1,
+      "profiler_group_id": 4,
+      "task_type": 127,
+      "total_data_count": 2,
+      "variant_id": 0
+    }
+  ],
+  "schema_version": 2,
+  "streaming_base_execution_mode": 0
+}

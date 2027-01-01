@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="810" viewBox="0 0 1440 810" role="img" aria-labelledby="title info">
+<title id="title">Two independent slot chains in the compiled MoE graph</title>
+<desc id="info">The even DataIds belong to slot A, the odd ones to B. Each row goes from Top-2 to W13, SiLU, W2 and weighted sum. W13 is highlighted because its branches can share a physical batch across the two rows.</desc>
+<rect width="1440" height="810" fill="#f8fafc"/>
+<g font-family="DejaVu Sans, Arial, sans-serif">
+<text x="62" y="64" font-size="19" font-weight="700" text-anchor="start" fill="#166064">BINNED MPK     /     COMPILER OUTPUT</text>
+<text x="60" y="126" font-size="49" font-weight="700" text-anchor="start" fill="#152743">Two slots, two independent chains</text>
+<text x="62" y="175" font-size="26" font-weight="400" text-anchor="start" fill="#455b72">Each box is a logical DataId. Each arrow is a stored dependency in data_edges.</text>
+<text x="56" y="292" font-size="27" font-weight="700" text-anchor="start" fill="#152743">Slot A</text>
+<text x="56" y="328" font-size="21" font-weight="400" text-anchor="start" fill="#526781">id 0</text>
+<rect x="157" y="232" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="259" y="285" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">Top-2</text>
+<text x="259" y="327" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D0</text>
+<rect x="407" y="232" width="204" height="124" rx="17" fill="#106566" stroke="#106566" stroke-width="2"/>
+<text x="509" y="285" font-size="26" font-weight="700" text-anchor="middle" fill="white">W13</text>
+<text x="509" y="327" font-size="25" font-weight="400" text-anchor="middle" fill="#ccfbec">D2</text>
+<rect x="657" y="232" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="759" y="285" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">SiLU × up</text>
+<text x="759" y="327" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D4</text>
+<rect x="907" y="232" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="1009" y="285" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">W2</text>
+<text x="1009" y="327" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D6</text>
+<rect x="1157" y="232" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="1259" y="285" font-size="22" font-weight="700" text-anchor="middle" fill="#152743">Weighted sum</text>
+<text x="1259" y="327" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D8</text>
+<text x="56" y="469" font-size="27" font-weight="700" text-anchor="start" fill="#152743">Slot B</text>
+<text x="56" y="505" font-size="21" font-weight="400" text-anchor="start" fill="#526781">id 1</text>
+<rect x="157" y="409" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="259" y="462" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">Top-2</text>
+<text x="259" y="504" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D1</text>
+<rect x="407" y="409" width="204" height="124" rx="17" fill="#106566" stroke="#106566" stroke-width="2"/>
+<text x="509" y="462" font-size="26" font-weight="700" text-anchor="middle" fill="white">W13</text>
+<text x="509" y="504" font-size="25" font-weight="400" text-anchor="middle" fill="#ccfbec">D3</text>
+<rect x="657" y="409" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="759" y="462" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">SiLU × up</text>
+<text x="759" y="504" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D5</text>
+<rect x="907" y="409" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="1009" y="462" font-size="26" font-weight="700" text-anchor="middle" fill="#152743">W2</text>
+<text x="1009" y="504" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D7</text>
+<rect x="1157" y="409" width="204" height="124" rx="17" fill="#ffffff" stroke="#c7d4e3" stroke-width="2"/>
+<text x="1259" y="462" font-size="22" font-weight="700" text-anchor="middle" fill="#152743">Weighted sum</text>
+<text x="1259" y="504" font-size="25" font-weight="400" text-anchor="middle" fill="#405a7a">D9</text>
+<path d="M 362 294 H 395" stroke="#617895" stroke-width="4"/>
+<path d="M 405 294 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 362 471 H 395" stroke="#617895" stroke-width="4"/>
+<path d="M 405 471 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 612 294 H 645" stroke="#617895" stroke-width="4"/>
+<path d="M 655 294 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 612 471 H 645" stroke="#617895" stroke-width="4"/>
+<path d="M 655 471 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 862 294 H 895" stroke="#617895" stroke-width="4"/>
+<path d="M 905 294 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 862 471 H 895" stroke="#617895" stroke-width="4"/>
+<path d="M 905 471 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 1112 294 H 1145" stroke="#617895" stroke-width="4"/>
+<path d="M 1155 294 l -15 -10 v 20 z" fill="#617895"/>
+<path d="M 1112 471 H 1145" stroke="#617895" stroke-width="4"/>
+<path d="M 1155 471 l -15 -10 v 20 z" fill="#617895"/>
+<rect x="56" y="588" width="1328" height="166" rx="18" fill="#e5f3f0" stroke="#cee6e3" stroke-width="1"/>
+<text x="88" y="632" font-size="19" font-weight="700" text-anchor="start" fill="#106566">WHERE THE RUNTIME TAKES OVER</text>
+<text x="88" y="678" font-size="30" font-weight="700" text-anchor="start" fill="#103f44">If A and B both select expert 7, one W13 batch can serve D2 and D3.</text>
+<text x="88" y="721" font-size="26" font-weight="400" text-anchor="start" fill="#244c54">SiLU becomes ready for each slot when the scheduler retires its second W13 branch.</text>
+</g>
+</svg>
