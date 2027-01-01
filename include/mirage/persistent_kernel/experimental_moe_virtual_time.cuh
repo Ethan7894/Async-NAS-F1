@@ -7,8 +7,8 @@ using Time = unsigned long long; // GPU %globaltimer, in nanoseconds.
 constexpr Time unknown = ~Time(0);
 
 __device__ inline Time wall_now() {
-#ifdef NAS_VIRTUAL_TIME_WALL_NOW
-  return NAS_VIRTUAL_TIME_WALL_NOW(); // The scripted replay supplies timer ticks.
+#ifdef NAS_VIRTUAL_TIME_WALL_NOW_TEST_ONLY
+  return NAS_VIRTUAL_TIME_WALL_NOW_TEST_ONLY(); // The scripted replay supplies timer ticks.
 #else
   Time now;
   asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now) :: "memory");
@@ -90,15 +90,17 @@ struct VirtualClock {
 struct FinishStamp {
   Lock lock;
   Time target;
-  Time issue, start, service;
-  Time publication;  // Sampled at ring release when completion tracing is enabled.
-  unsigned worker;
+  // Timing details for traces. Only target participates in scheduling.
+  Time issue_DIAGNOSTIC_ONLY, start_DIAGNOSTIC_ONLY, service_DIAGNOSTIC_ONLY, publication_DIAGNOSTIC_ONLY;
+  unsigned worker_DIAGNOSTIC_ONLY;
 
   // Controller owns this entry exclusively between retirement and queue
   // release. The worker writes this generation's timing before its ring release.
-  __device__ void reset(Time issue_time, unsigned worker_id) {
-    issue = issue_time;
-    worker = worker_id;
+  __device__ void reset(Time issue_time_DIAGNOSTIC_ONLY, unsigned worker_id_DIAGNOSTIC_ONLY) {
+    // The runtime reads issue and worker only when recording completion traces.
+    // Queue publication uses PreparedDispatch::worker to identify the destination.
+    issue_DIAGNOSTIC_ONLY = issue_time_DIAGNOSTIC_ONLY;
+    worker_DIAGNOSTIC_ONLY = worker_id_DIAGNOSTIC_ONLY;
     target = unknown;
   }
 
@@ -108,9 +110,10 @@ struct FinishStamp {
     lock.take();
     Time end_wall = wall_now();
     while (end_wall == begin.wall) end_wall = wall_now();
-    start = begin.virt;
-    service = end_wall - begin.wall;
-    target = start + service;
+    const Time elapsed = end_wall - begin.wall;
+    target = begin.virt + elapsed;
+    start_DIAGNOSTIC_ONLY = begin.virt;
+    service_DIAGNOSTIC_ONLY = elapsed;
     lock.release();
     return end_wall;
   }

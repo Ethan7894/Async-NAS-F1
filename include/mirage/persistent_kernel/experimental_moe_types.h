@@ -43,7 +43,10 @@
 #if NAS_BATCH_ALL_OPS && !NAS_SELECTOR_FIFO
 #error "All-operation batching uses the existing FIFO selector"
 #endif
-#if NAS_BATCH_ALL_OPS && (defined(NAS_INVESTIGATE_ALL_ROWS) || defined(NAS_MOE_OCCUPANCY) || defined(NAS_COMPARE_TASK_TIMING) || defined(NAS_DENSE_PROMPT_STATS_ADDRESS) || defined(NAS_SLOT_POOL_STATS_ADDRESS) || defined(NAS_LATENCY_DIAGNOSTIC))
+#if NAS_BATCH_ALL_OPS && \
+    (defined(NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY) || defined(NAS_MOE_OCCUPANCY_DIAGNOSTIC_ONLY) || \
+     defined(NAS_DENSE_PROMPT_STATS_ADDRESS_DIAGNOSTIC_ONLY) || \
+     defined(NAS_SLOT_POOL_STATS_ADDRESS_DIAGNOSTIC_ONLY) || defined(NAS_LATENCY_DIAGNOSTIC_ONLY))
 #error "Legacy projection-only diagnostics do not describe all-operation bins"
 #endif
 
@@ -56,7 +59,7 @@
     defined(MODE_ONLINE_NOTOKEN) || defined(MODE_ONEPASS) || defined(MODE_MULTI_TURN)
 #error "Virtual scheduling requires offline experimental FIFO all-operation batching"
 #endif
-#if defined(NAS_INVESTIGATE_COMPLETION_BUDGET) || defined(NAS_INVESTIGATE_LOCKSTEP_RESTART)
+#if defined(NAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY) || defined(NAS_INVESTIGATE_LOCKSTEP_RESTART_TEST_ONLY)
 #error "Virtual scheduling requires full due-completion drains and independent slot restarts"
 #endif
 #include "experimental_moe_virtual_time.cuh"
@@ -100,9 +103,10 @@ static_assert(EXPERIMENTAL_MOE_TOP_K >= 1 && EXPERIMENTAL_MOE_TOP_K <= 8,
 // These older diagnostics describe one physical row per active slot. Reject
 // unsupported combinations instead of silently counting branches as requests.
 #if (NAS_MOE_TOP_K > 1 || NAS_PREFILL_CHUNK_ROWS > 1) && \
-    (defined(NAS_INVESTIGATE_ALL_ROWS) || defined(NAS_INVESTIGATE_LOCKSTEP_RESTART) || \
-     defined(NAS_MOE_OCCUPANCY) || defined(NAS_COMPARE_TASK_TIMING))
-#error "Legacy cohort, occupancy, and task-timing modes require one token and one branch per slot"
+    (defined(NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY) || \
+        defined(NAS_INVESTIGATE_LOCKSTEP_RESTART_TEST_ONLY) || \
+        defined(NAS_MOE_OCCUPANCY_DIAGNOSTIC_ONLY))
+#error "Legacy cohort and occupancy modes require one token and one branch per slot"
 #endif
 constexpr uint32_t EXPERIMENTAL_MOE_EXPERTS = 128;
 // Experiment override: pool capacity limits outstanding physical batches,
@@ -274,23 +278,15 @@ struct ExperimentalMoeMember {
 struct alignas(16) ExperimentalMoeBatch {
   // Sequence identifies a dispatch within this invocation, and the index names reusable
   // storage. A late completion may never refer to a new occupant of that storage.
-  uint32_t sequence, live, op_id, expert, count; // expert is the first mask entry.
-  uint32_t expert_count; // At most two for early or deadline coalescing.
+  uint32_t sequence, op_id, expert; // (op_id, expert) identifies the source bin.
+  uint32_t live, count;
   // One worker consumes this entire list and publishes a single completion.
   ExperimentalMoeMember members[EXPERIMENTAL_MOE_BATCH_CAPACITY];
-  // Compact physical rows gather/scatter independently. Let t=slot*P+token:
-  // W13 reads t and writes t*R+branch; W2 reads/writes t*R+branch.
-  // Row operations and dense projections read/write t. SiLU and the weighted
-  // sum address all R branch vectors inside their adapter. For attention,
-  // token is zero and the copied TaskDesc selects a head of the whole chunk.
-  // Argmax uses its native TaskDesc to write one prediction at index slot.
-  // This mixes prefill/decode members without moving activation buffers.
+  // Note that inputs and outputs may lack spatial locality across rows.
   alignas(16) uint32_t input_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) uint32_t output_rows[EXPERIMENTAL_MOE_BATCH_CAPACITY];
-  // Expert-major membership. Only mask[0..expert_count) rows are read by the
-  // kernel; the controller initializes those complete 16-entry rows on reuse.
-  // Each physical row has binary membership in exactly one expert. Logical
-  // top-k is expanded by the scheduler; the physical kernel still uses top-1.
+  // The projection kernel reads mask[0] (expert), mask[E] (always one),
+  // and that expert's 16 membership values. Top-k expands before dispatch.
   alignas(16) int32_t routing[EXPERIMENTAL_MOE_EXPERTS *
                               EXPERIMENTAL_MOE_BATCH_CAPACITY];
   alignas(16) int32_t mask[EXPERIMENTAL_MOE_EXPERTS + 4];
@@ -303,17 +299,18 @@ struct PreparedDispatch {
 // Diagnostic boundaries only. The controller aggregates successful selections
 // after publishing their descriptors.
 struct ExperimentalMoeSelectionTiming {
-  unsigned long long boundary[5] = {};
-  uint32_t groups = 0u;
+  unsigned long long boundary_DIAGNOSTIC_ONLY[5] = {};
+  uint32_t groups_DIAGNOSTIC_ONLY = 0u;
 };
 
-#ifdef NAS_DISPATCH_BREAKDOWN
+#ifdef NAS_DISPATCH_BREAKDOWN_DIAGNOSTIC_ONLY
 struct ExperimentalMoeDispatchTiming {
-  unsigned long long begin, lookup_end, selection_end, descriptor_end;
-#ifdef NAS_SELECTOR_BREAKDOWN
-  ExperimentalMoeSelectionTiming selector;
-  uint32_t group_count;
-  unsigned long long membership_begin, membership_end;
+  unsigned long long begin_DIAGNOSTIC_ONLY, lookup_end_DIAGNOSTIC_ONLY, selection_end_DIAGNOSTIC_ONLY,
+      descriptor_end_DIAGNOSTIC_ONLY;
+#ifdef NAS_SELECTOR_BREAKDOWN_DIAGNOSTIC_ONLY
+  ExperimentalMoeSelectionTiming selector_DIAGNOSTIC_ONLY;
+  uint32_t group_count_DIAGNOSTIC_ONLY;
+  unsigned long long membership_begin_DIAGNOSTIC_ONLY, membership_end_DIAGNOSTIC_ONLY;
 #endif
 };
 #endif
@@ -387,8 +384,6 @@ struct ExperimentalMoeState {
   // here, but its ready task follows the ordinary worker path.
   int32_t const *data_to_op_id;
   uint32_t in_flight, next_sequence;
-  uint32_t early_coalesce; // Host opt-ins; preserved across invocation resets.
-  uint32_t deadline_coalesce;
   // Sequential layers permit one unfinished batched logical operation per slot.
   // The single scheduler counts unfinished members of this slot's DataId.
   // A chunk of n tokens contributes n row members, n*R expert members, or
@@ -422,14 +417,14 @@ struct ExperimentalMoeState {
 #endif
   // Controller-only scratch. Only this decision's prepared prefix is read.
   PreparedDispatch prepared_dispatches[EXPERIMENTAL_MOE_POOL];
-#ifdef NAS_LATENCY_DIAGNOSTIC
-  unsigned long long prepare_duration_ns[EXPERIMENTAL_MOE_POOL];
+#ifdef NAS_LATENCY_DIAGNOSTIC_ONLY
+  unsigned long long prepare_duration_ns_DIAGNOSTIC_ONLY[EXPERIMENTAL_MOE_POOL];
 #endif
-#if defined(NAS_DENSE_PROMPT_STATS_ADDRESS) || defined(NAS_SELECTOR_BREAKDOWN)
-  uint32_t prepared_reason[EXPERIMENTAL_MOE_POOL];
+#if defined(NAS_DENSE_PROMPT_STATS_ADDRESS_DIAGNOSTIC_ONLY) || defined(NAS_SELECTOR_BREAKDOWN_DIAGNOSTIC_ONLY)
+  uint32_t prepared_reason_DIAGNOSTIC_ONLY[EXPERIMENTAL_MOE_POOL];
 #endif
-#ifdef NAS_DISPATCH_BREAKDOWN
-  ExperimentalMoeDispatchTiming prepared_timing[EXPERIMENTAL_MOE_POOL];
+#ifdef NAS_DISPATCH_BREAKDOWN_DIAGNOSTIC_ONLY
+  ExperimentalMoeDispatchTiming prepared_timing_DIAGNOSTIC_ONLY[EXPERIMENTAL_MOE_POOL];
 #endif
 };
 }} // namespace mirage::runtime

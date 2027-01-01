@@ -97,7 +97,7 @@ def make_kernel(torch, mi, slots, workers):
 
 
 @contextmanager
-def compilation(args, output, trace, queue_size, wake_stats=None):
+def compilation(args, output, trace, queue_size, wake_stats_DIAGNOSTIC_ONLY=None):
     module = importlib.import_module('mirage.mpk.persistent_kernel')
     original = module.get_compile_command
     commands = []
@@ -113,17 +113,17 @@ def compilation(args, output, trace, queue_size, wake_stats=None):
             f'-DNAS_MOE_WORKER_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={queue_size}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={1 << (2 * args.requests * 64 + 3).bit_length()}']
-        if wake_stats is not None:
-            flags.append(f'-DNAS_MOE_WAKE_STATS_ADDRESS={wake_stats.data_ptr()}ULL')
+        if wake_stats_DIAGNOSTIC_ONLY is not None:
+            flags.append(f'-DNAS_MOE_WAKE_STATS_ADDRESS_DIAGNOSTIC_ONLY={wake_stats_DIAGNOSTIC_ONLY.data_ptr()}ULL')
         if args.virtual_time:
             flags += ['-DNAS_SCHED_VIRTUAL_TIME=1',
-                      f'-DNAS_SCHED_DECISION_DELAY_NS={args.decision_delay_us * 1000}ULL']
+                      f'-DNAS_SCHED_DECISION_DELAY_NS_TEST_ONLY={args.decision_delay_us * 1000}ULL']
         if trace is not None:
             flags += [f'-I{ROOT / "demo/context_io"}', '-DMIRAGE_END_TRACE',
                 f'-DEND_TRACE_BUFFER_ADDRESS={trace.data_ptr()}ULL',
                 f'-DEND_TRACE_CAPACITY={trace.shape[0] - 1}ULL',
                 '-DEND_TRACE_DELAY_NS=0ULL', '-DEND_TRACE_DELAY_TASKS=0',
-                '-DNAS_MOE_BRANCH_TRACE=1']
+                '-DNAS_MOE_BRANCH_TRACE_DIAGNOSTIC_ONLY=1']
         cmd[1:1] = flags
         save(output / 'compile_command_initial.json', cmd)
         commands.append(cmd)  # compile() appends geometry flags to this same list.
@@ -247,8 +247,7 @@ def main():
         MIRAGE_DENSE_BATCHING='both', MIRAGE_MOE_BATCH_ROWS='2', MIRAGE_MOE_TIMEOUT_US='100',
         MIRAGE_DENSE_BATCH_ROWS='2', MIRAGE_DENSE_TIMEOUT_US='100',
         MIRAGE_ROW_BATCH_ROWS='1', MIRAGE_ROW_TIMEOUT_US='0',
-        MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0',
-        MIRAGE_COMPARE_SEQUENCE_REPEATS='1', MPK_MAX_TOKENS_PER_REQUEST=str(args.slots * P))
+        MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY='1', MPK_MAX_TOKENS_PER_REQUEST=str(args.slots * P))
     sys.path.insert(0, str(ROOT / 'python'))
     pk = None
     try:
@@ -305,7 +304,8 @@ def main():
         generated = torch.empty((contexts, 1), dtype=torch.int64, device='cuda')
         saved = torch.empty((contexts, H), dtype=torch.bfloat16, device='cuda')
         trace = torch.zeros((args.trace_capacity + 1, 12), dtype=torch.int64, device='cuda') if args.trace else None
-        wake_stats = torch.empty(8, dtype=torch.int64, device='cuda') if args.wake_stats else None
+        wake_stats_DIAGNOSTIC_ONLY = (
+            torch.empty(8, dtype=torch.int64, device='cuda') if args.wake_stats else None)
         # A decode pass could dispatch each KV head separately. Charging the
         # same worst case for every consumed prefill token bounds mixed batches.
         per_token = sum((R if row['operator'] in ('gate_up', 'down') else
@@ -316,7 +316,7 @@ def main():
         save(out / 'queue_capacity_proof.json', dict(consumed_token_bound=contexts,
             worker_items_per_token_bound=per_token, total_work_bound=bound, queue_size=queue_size,
             attention='one item and one completion per descriptor, bounded above by one per KV head per consumed token'))
-        with compilation(args, out, trace, queue_size, wake_stats):
+        with compilation(args, out, trace, queue_size, wake_stats_DIAGNOSTIC_ONLY):
             pk.compile(context_io=(inputs, saved, buffers['slot_ids'], buffers[f'layer{LAYERS-1}_final']),
                 context_chunk_size=P, context_prefill=(prompt_lengths, lengths),
                 context_autoregressive=(buffers['predicted_tokens'], generated), output_dir=str(out))
@@ -342,8 +342,8 @@ def main():
             lengths.fill_(-1)
             if trace is not None:
                 trace.zero_()
-            if wake_stats is not None:
-                wake_stats.fill_(-1)
+            if wake_stats_DIAGNOSTIC_ONLY is not None:
+                wake_stats_DIAGNOSTIC_ONLY.fill_(-1)
             torch.cuda.synchronize()
             begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             begin.record()
@@ -426,10 +426,10 @@ def main():
                 expected_argmax_calls=expected_argmax_calls,
                 expected_skipped_argmax_rows=skipped_argmax_rows,
                 numerical_failures=failures, matched_baseline=bool(args.baseline))
-            if wake_stats is not None:
+            if wake_stats_DIAGNOSTIC_ONLY is not None:
                 names = ('idle_misses', 'completion', 'control', 'deadline', 'host',
                          'decisions', 'fifo_scans', 'published')
-                counts = dict(zip(names, wake_stats.tolist()))
+                counts = dict(zip(names, wake_stats_DIAGNOSTIC_ONLY.tolist()))
                 assert min(counts.values()) >= 0
                 assert sum(counts[name] for name in ('completion', 'control', 'deadline', 'host')) == counts['decisions']
                 assert counts['fifo_scans'] >= counts['published']

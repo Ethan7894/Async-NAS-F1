@@ -103,8 +103,7 @@ class ResidentModelRunner:
             MIRAGE_TASK_GRAPH_MODE='resident_data', MIRAGE_RESIDENT_EXECUTION_MODE='scheduler_dispatch',
             MIRAGE_DENSE_BATCHING=dense_batching, MIRAGE_MOE_BATCH_ROWS='8', MIRAGE_MOE_TIMEOUT_US='100',
             MIRAGE_DENSE_BATCH_ROWS='8', MIRAGE_DENSE_TIMEOUT_US='100',
-            MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0',
-            MIRAGE_COMPARE_SEQUENCE_REPEATS='1', MPK_MAX_TOKENS_PER_REQUEST='64')
+            MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY='1', MPK_MAX_TOKENS_PER_REQUEST='64')
 
         if all_ops_mode is not None:
             os.environ.update(MIRAGE_ROW_BATCH_ROWS=str(row_batch_rows),

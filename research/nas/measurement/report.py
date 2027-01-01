@@ -46,7 +46,7 @@ def dense_summary(output, reports):
         f"MoE B/T is 8 rows / 100 microseconds. Dense B/T is {first['dense_threshold']} rows / "
         f"{first['dense_timeout_us']} microseconds. Capacity and the shared descriptor pool are both 16. "
         f"Completion drain budget is {first['completion_budget'] or 'the full published prefix'}. FIFO keeps the oldest-eligible rule, "
-        '(op_id, expert) tie rule, and readiness/ownership guards. Companion policies are off.', '',
+        '(op_id, expert) tie rule, and readiness/ownership guards. Each batch selects one bin.', '',
         'Each mode has one uninstrumented control and a separate diagnostic invocation. '
         'Loading happens once; compilation, loading, and host analysis are outside invocation timing. '
         'Diagnostics can change batch formation. Exact tokens and lengths must match the preserved control.', '',
@@ -87,8 +87,8 @@ def write_report(output):
     text = ['# Compact FIFO records and packed-weight comparison', '',
         'Real 48-layer Qwen3-30B-A3B, identical 64 offline prompts; 16 slots, 16 worker CTAs, '
         'one controller; P=4, top-k=8, H=2048, I=768, 128 experts. MoE threshold 8, timeout '
-        '100 microseconds, batch capacity 16, descriptor pool 16. Dense batching and both '
-        'companion policies are off. ContextIO hidden-output saving remains on.', '',
+        '100 microseconds, batch capacity 16, descriptor pool 16. Dense batching is off. '
+        'Each batch uses one expert. ContextIO hidden-output saving remains on.', '',
         'All FIFO variants use the same counts, member queues, oldest-eligible rule, '
         'and (op_id, expert) equal-age tie rule. fifo is the preserved baseline. '
         'fifo_cached stores the head timestamp per bin. fifo_cached_unchecked also '

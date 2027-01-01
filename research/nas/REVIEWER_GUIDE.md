@@ -3,10 +3,15 @@
 Audience: human reviewers familiar with the original NAS runtime.
 
 This guide is for someone who knows the original NAS runtime and is returning
-to the project. The central change is **independent request-slot progression,
-with ready projection rows grouped into physical batches at runtime**. The
-compiler still supplies logical dependencies. Batching changes how selected
-logical work executes; it does not remove those dependencies.
+to the project. The central change is **independent request-slot progression
+with ready work grouped into batches at runtime**. The compiler supplies the
+dependencies. The scheduler can batch work across slots while preserving
+each slot's dependencies.
+
+For code review and cleanup, see [Patch 3C implementation decisions and gotchas](IMPLEMENTATION_DECISIONS.md).
+It covers [mixed-slot attention](IMPLEMENTATION_DECISIONS.md#mixed-slot-attention),
+[member counts](IMPLEMENTATION_DECISIONS.md#what-fills-a-bin) and
+[which state must survive dispatch](IMPLEMENTATION_DECISIONS.md#three-different-ways-to-be-done).
 
 For commands, see [How to run](HOW_TO_RUN.md). For import history and preserved
 baselines, see [Provenance](PROVENANCE.md).
@@ -14,7 +19,8 @@ baselines, see [Provenance](PROVENANCE.md).
 
 | Source | What to expect |
 |---|---|
-| This checkout, `nas-async` | Full 48-layer Qwen3-30B-A3B, top-8, successive prefill chunks, autoregressive decode, EOS/cap stopping, offline replacement, FIFO bins for W13/W2 |
+| Earlier `nas-async` path | Full 48-layer Qwen3-30B-A3B, top-8, successive prefill chunks, autoregressive decode, EOS/cap stopping, offline replacement, FIFO bins for W13/W2 |
+| Patch 3C, all-ops FIFO | Bins from embedding through argmax, including attention. The optional virtual clock runs offline. |
 
 
 ## What changed relative to the shared-iteration resident path
@@ -64,7 +70,7 @@ Function names are included because line numbers change during experiments.
 | Slot epoch | Completed/active graph-pass generation; increases across replacement requests too |
 | `slot_token_position` | Position of this pass's first input token in the current sequence/KV cache; advances by the active row count and resets on replacement (example below) |
 | `op_id` | Concrete batched operation identity, including its layer and kind; not just W13 versus W2 |
-| Token / branch | Row within a chunk / selected expert rank within that token |
+| Token / branch | Token within a chunk and its zero-based expert rank for W13/W2. Attention uses token zero and the KV head index. Ordinary rows use branch zero. |
 | Descriptor index / `batch.sequence` | Reusable physical-batch storage / generation of a publication; neither is a slot epoch |
 
 
@@ -97,17 +103,18 @@ wait it reads the queue tails and backs off without scanning the bins. The
 last unsuccessful FIFO scan supplies the deadline. A full descriptor pool
 disarms it until a completion frees space.
 
-1. Read the completion ring’s published tail once and sample GPU wall time.
-   Handle every completion below that tail, including logical joins and descriptor
-   retirement. Drain the control queue through any restarts and root admissions.
+1. In wall-clock mode, sample the published completion tail and GPU wall
+   time. Drain that prefix. In offline virtual mode, freeze the clock and
+   acquire all completions due at or before the cutoff, including any still
+   being published. Handle logical joins and descriptor retirement, then
+   drain the control queue through any restarts and root admissions.
    In online mode, poll the host once and handle controls from that poll.
 2. Use the sampled time to choose the oldest eligible bin, reserve its descriptor
    and assign a round-robin worker. Repeat while an eligible bin and a descriptor
    are available. Each reservation appends a descriptor index and worker to
    `state.prepared_dispatches`.
 3. Publish those tagged items to worker queues in selection order. A worker can
-   receive several items in one decision. A completion published after the
-   captured tail becomes input to the next decision.
+   receive several items in one decision. Resume the clock in virtual mode.
 
 Online admission checks the host request flag while a slot is reusable.
 If the host holds output rows or its completion ring is full, the idle probe
@@ -121,13 +128,14 @@ validation, not just a larger launch parameter.
 
 ## Readiness, FIFO selection, and ownership
 
-1. `experimental_moe_ready()` enqueues tasks onto workers. Ordinary non binned tasks enter a worker queue directly. Enabled binned tasks instead
-   establish `remaining_branches[slot] = active_rows * num_branches`(the histogram we discussed) and populate
-   `pending[slot]`(state metadata).
-2. Each member is appended to the FIFO for `key = op_id * 128 + expert` op_id encodes information about what layer it is in. There is one FIFO
-   structure containing many per-bin linked lists, not one shared-order queue.
-   The field `fifo.head[key]` (`state.fifo.head[key]` in the runtime)
-   stores the head of a bin's linked list; This FIFO is essentially a set indexed by the bin. 
+1. `experimental_moe_ready()` queues ordinary tasks directly. For an enabled
+   bin it fills `pending[slot]` and sets `remaining_branches[slot]` to
+   `experimental_moe_member_rows(op.kind, active_rows) * op.num_branches`.
+   Attention contributes one member per KV head for the entire chunk.
+2. Each member enters the FIFO for `key = op_id * 128 + expert`. The
+   concrete `op_id` distinguishes layers and repeated operations within a
+   layer. One FIFO structure holds many linked lists. The field
+   `state.fifo.head[key]` stores the first member of that bin.
 3. Selection scans nonempty bins. A bin is eligible at `count >= B` **or** age
    `>= T`. The oldest eligible bin wins; equal timestamps use the smaller key.
    The selector takes its oldest `min(count, 16)` members. B is an eligibility
@@ -147,7 +155,7 @@ slot terminal(s) finish -> COMPLETE + captured-epoch control message
       reset this slot's predecessor/completion state
       activate slot_iteration + 1
       publish slot-dispatch control message
-  -> dispatch_slot(): enqueue roots for scheduler_dispatch
+  -> dispatch_slot(): admit binned roots or enqueue ordinary roots
 ```
 
 `make_slot_restart_plan()` runs during host initialization, not on the GPU. It
@@ -159,7 +167,9 @@ For native prefill, `prepare_slot()` selects `prepare_prefill_request()`; the
 older HF-prefix `prepare_decode_request()` path is not used. P is the prefill
 chunk capacity and the allocation stride. `slot_chunk_rows` is P during a full
 prompt chunk and 1 during decode.
-`slot_token_position` advances by P during prefill and by 1 during decode. During prefill, **all rows in a chunk runs in lockstep**. 
+`slot_token_position` advances by the number of active rows. During prefill,
+members of a chunk may finish in separate batches. Their slot advances to
+the next logical operation once all members of the current one finish.
 
 ## Compiler integration to review
 
@@ -230,7 +240,10 @@ that changes under these measured timings. [Run instructions](HOW_TO_RUN.md#run-
   terminal join, including those that skip the reduction. This keeps the
   predicted ID available for autoregressive feedback when the slot advances.
   [Family settings](experiments/all_ops_bins/README.md)
-- **Paged attention is not supported** Since it is unsafe to access a CSR page table concurrently, so every requests gets a fixed KV cache of one page (64 tokens). The kv cache is updated in the multi head attention task. 
+- **KV ownership.** The paged attention kernel uses one private 64-position
+  page per slot per layer. Page zero is relative to that slot's K/V views.
+  Attention writes the current tokens' K/V into those views. Supporting
+  longer sequences would require managing additional pages.
 
 
 [FIFO replay tests](tests/test_fifo.cc) cover selection, partial drains, reset,

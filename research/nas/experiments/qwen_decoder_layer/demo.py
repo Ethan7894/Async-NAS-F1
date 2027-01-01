@@ -170,7 +170,7 @@ def validate_graph(graph, slots, layers, readout=False, chunk_rows=1, *, joined_
 
 
 @contextmanager
-def compile_options(args, out, capture_io, trace):
+def compile_options(args, out, capture_io_DIAGNOSTIC_ONLY, trace):
     """Use the existing bounded batching/capture switches for this demo only."""
     module = importlib.import_module('mirage.mpk.persistent_kernel')
     original = module.get_compile_command
@@ -180,7 +180,7 @@ def compile_options(args, out, capture_io, trace):
         flags = [f'-I{HERE}', '-DMIRAGE_EXPERIMENTAL_MOE_BATCHING=1',
             f'-DNAS_MOE_TOP_K={TOP_K}', f'-DNAS_MOE_STATE_SLOTS={args.slots}',
             f'-DNAS_MOE_LAYERS={args.layers}', f'-DNAS_MOE_H={H}', f'-DNAS_MOE_I={I}',
-            f'-DNAS_COMPARE_IO_ADDRESS={capture_io.data_ptr()}ULL',
+            f'-DNAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY={capture_io_DIAGNOSTIC_ONLY.data_ptr()}ULL',
             f'-DNAS_MOE_WORKER_QUEUE_LEN={args.work_queue_capacity}',
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={args.work_queue_capacity}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={args.control_queue_capacity}']
@@ -189,7 +189,7 @@ def compile_options(args, out, capture_io, trace):
                 f'-DEND_TRACE_BUFFER_ADDRESS={trace.data_ptr()}ULL',
                 f'-DEND_TRACE_CAPACITY={trace.shape[0] - 1}ULL',
                 '-DEND_TRACE_DELAY_NS=0ULL', '-DEND_TRACE_DELAY_TASKS=0',
-                '-DNAS_MOE_BRANCH_TRACE=1']
+                '-DNAS_MOE_BRANCH_TRACE_DIAGNOSTIC_ONLY=1']
         cmd[1:1] = flags
         save_json(out / 'compile_command.json', cmd)
         return cmd
@@ -372,7 +372,7 @@ def main():
     os.environ.update(MIRAGE_HOME=str(ROOT), MIRAGE_ROOT=str(ROOT),
         MIRAGE_TASK_GRAPH_MODE='resident_data', MIRAGE_RESIDENT_EXECUTION_MODE='scheduler_dispatch',
         MIRAGE_MOE_BATCH_ROWS=str(args.batch_rows), MIRAGE_MOE_TIMEOUT_US=str(args.timeout_us),
-        MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0', MIRAGE_DENSE_BATCHING='none')
+        MIRAGE_DENSE_BATCHING='none')
     os.environ.pop('MIRAGE_RESIDENT_SLOT_ITERATIONS', None)
     pk = None
     try:
@@ -425,7 +425,7 @@ def main():
             for name, target in captures.items()], device='cuda', dtype=torch.int64)
         visits = torch.zeros(contexts, device='cuda', dtype=torch.int32)
         owners = torch.empty_like(visits)
-        capture_io = torch.tensor([descriptors.data_ptr(), len(captures), visits.data_ptr(), owners.data_ptr()],
+        capture_io_DIAGNOSTIC_ONLY = torch.tensor([descriptors.data_ptr(), len(captures), visits.data_ptr(), owners.data_ptr()],
                                  device='cuda', dtype=torch.int64)
         saved = torch.empty((contexts, H), device='cuda', dtype=torch.bfloat16)
         trace = torch.zeros((args.trace_capacity + 1, 12), device='cuda', dtype=torch.int64) if args.trace else None
@@ -440,7 +440,7 @@ def main():
         print('Compiling the native-generated persistent kernel...', flush=True)
         # ContextIO still saves the decoder hidden vector. Its raw-bit capture
         # hook also saves the int64 prediction before the slot is reused.
-        with compile_options(args, out, capture_io, trace):
+        with compile_options(args, out, capture_io_DIAGNOSTIC_ONLY, trace):
             pk.compile(context_io=(ids, saved, buffers['slot_ids'], buffers[f'layer{layers-1}_final']),
                        context_sequence=(args.steps, args.prefix), output_dir=str(out))
         status['compiled'] = True

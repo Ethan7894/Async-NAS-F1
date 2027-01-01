@@ -347,7 +347,7 @@ for `measure.py`; retain existing results rather than replacing them.
 | MoE eligibility | B=8 useful members or T=100 **microseconds**, not 100 ms |
 | Physical capacity / descriptor pool | 16 selected members / 16 live descriptor slots |
 | Dense batching on `nas-async` | Off for this chunked-prefill graph |
-| Companions / cohort gating | Off |
+| Expert membership | One expert per descriptor, with independent slot progress |
 | Completion drain | CLI default 1; commands above and Slurm launcher explicitly use 16 |
 
 The harness sets these environment/compile options itself. Exporting a different

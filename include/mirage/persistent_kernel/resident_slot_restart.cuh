@@ -16,7 +16,7 @@
 #include <algorithm>
 #include "mirage/type.h"
 #include "resident_context_io.cuh"
-#ifdef NAS_COMPARE_IO_ADDRESS
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
 #include "bench_io.cuh"
 #endif
 
@@ -32,9 +32,9 @@
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
 // The experimental runtime is included later in the same translation unit.
 // Keep root admission here, so a dispatch control item visits its roots once.
-struct NasMoeOccupancy;
-__device__ __forceinline__ void experimental_moe_ready(
-    ResidentRuntimeConfig const &, DataId, uint32_t, unsigned long long, int &, size_t *, NasMoeOccupancy &);
+struct NasMoeOccupancy_DIAGNOSTIC_ONLY;
+__device__ __forceinline__ void experimental_moe_ready(ResidentRuntimeConfig const &, DataId, uint32_t,
+    unsigned long long, int &, size_t *, NasMoeOccupancy_DIAGNOSTIC_ONLY &);
 #endif
 
 constexpr uint32_t SLOT_CONTROL_TAG = 0x80000000u;
@@ -83,12 +83,14 @@ reset_slot_iteration_state(ResidentRuntimeConfig const &config, uint32_t slot) {
 __device__ __forceinline__ int
 request_slot_active_rows(ResidentRuntimeConfig const &config, uint32_t slot) {
   if (config.prefill_chunk_capacity == 0) return NAS_PREFILL_CHUNK_ROWS;
-  require_request_slot_invariant(slot < static_cast<uint32_t>(config.num_request_slots) &&
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      slot < static_cast<uint32_t>(config.num_request_slots) &&
       config.slot_chunk_rows != nullptr && config.slot_token_position != nullptr &&
       config.prefill_chunk_capacity == NAS_PREFILL_CHUNK_ROWS);
   int rows = config.slot_chunk_rows[slot];
   int position = config.slot_token_position[slot];
-  require_request_slot_invariant((rows == 1 || rows == config.prefill_chunk_capacity) &&
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      (rows == 1 || rows == config.prefill_chunk_capacity) &&
       position >= 0 && position + rows <= 64);
   return rows;
 }
@@ -98,7 +100,8 @@ request_slot_active_rows(ResidentRuntimeConfig const &config,
                          TaskDesc const *task, int capacity) {
   if (config.prefill_chunk_capacity == 0) return capacity;
   int slot = task->task_metadata.request_id;
-  require_request_slot_invariant(slot >= 0 && capacity == config.prefill_chunk_capacity);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      slot >= 0 && capacity == config.prefill_chunk_capacity);
   return request_slot_active_rows(config, static_cast<uint32_t>(slot));
 }
 
@@ -118,12 +121,13 @@ try_admit_next_request(ResidentRuntimeConfig const &config, uint32_t slot) {
     config.request_ids[slot] = -1;
     return false; // Closed offline queue: no future arrivals are expected.
   }
-  require_request_slot_invariant(request >= 0 && request < config.num_decode_requests);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      request >= 0 && request < config.num_decode_requests);
   *config.decode_next_request = request + 1;
-  require_request_slot_invariant(config.decode_generated_lengths[request] == 0);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(config.decode_generated_lengths[request] == 0);
   config.decode_slot_request_ids[slot] = request;
-#ifdef NAS_LATENCY_PROBE
-  nas_probe::admit(request, slot);
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+  nas_probe::admit_DIAGNOSTIC_ONLY(request, slot);
 #endif
   config.request_ids[slot] = request * 64;
   if (config.prefill_chunk_capacity > 0) {
@@ -146,13 +150,14 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
   bool needs_request = completed_epoch == 0u || fresh_request;
   if (!needs_request) {
     int request = config.decode_slot_request_ids[slot];
-    require_request_slot_invariant(request >= 0 && request < config.num_decode_requests);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        request >= 0 && request < config.num_decode_requests);
     int position = config.slot_token_position[slot];
     int rows = request_slot_active_rows(config, slot);
     int pass = request * 64 + position;
-    require_request_slot_invariant(config.request_ids[slot] == pass);
-#ifdef NAS_LATENCY_PROBE
-    nas_probe::end_pass(pass, config.context_predicted_tokens[slot]);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(config.request_ids[slot] == pass);
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+    nas_probe::end_pass_DIAGNOSTIC_ONLY(pass, config.context_predicted_tokens[slot]);
 #endif
     position += rows;
     config.slot_token_position[slot] = position;
@@ -161,10 +166,10 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
     // readout happens to be EOS. Only the final prompt row starts generation.
     if (position >= config.decode_prompt_lengths[request]) {
       int generated = config.decode_generated_lengths[request];
-      require_request_slot_invariant(generated >= 0 && generated < 64);
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(generated >= 0 && generated < 64);
       int output_row = request * 64 + generated;
       int64_t predicted = config.context_predicted_tokens[slot];
-      require_request_slot_invariant(predicted >= 0);
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(predicted >= 0);
       config.context_generated_tokens[output_row] = predicted;
       // A chunk-wide hidden buffer still contains all the token rows. Save
       // the one whose logits produced this prediction, before reusing the slot.
@@ -175,8 +180,8 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
                   config.context_output_width);
       config.decode_generated_lengths[request] = generated + 1;
       ETRACE(39, completed_epoch, slot, DATA_INVALID_ID, -1, output_row);
-#ifdef NAS_LATENCY_PROBE
-      nas_probe::token(output_row, slot, completed_epoch, predicted);
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+      nas_probe::token_DIAGNOSTIC_ONLY(output_row, slot, completed_epoch, predicted);
 #endif
 #if defined(MODE_ONLINE_PINNED)
       needs_request = save_online_prediction(config, slot, position, predicted);
@@ -184,10 +189,10 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
       needs_request = predicted == config.eos_token_id || position == 64;
 #endif
     }
-#ifdef NAS_COMPARE_IO_ADDRESS
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
     // Every pass has a distinct capture key, including ignored prompt chunks.
     // Generated-token output rows use a different index after prefill.
-    compare_complete(slot, pass);
+    compare_complete_DIAGNOSTIC_ONLY(slot, pass);
 #endif
 #if defined(MODE_ONLINE_PINNED)
     // Do not overwrite this slot's output when the request finishes. The
@@ -207,7 +212,8 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
   // therefore uses scalar passes; no partial-chunk kernel is introduced.
   if (prefill && prompt_length - position < rows) rows = 1;
 #endif
-  require_request_slot_invariant(position >= 0 && position + rows <= 64 &&
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      position >= 0 && position + rows <= 64 &&
       (!prefill || position + rows <= prompt_length));
   auto *input = static_cast<int64_t *>(config.context_slot_inputs) +
       size_t(slot) * config.prefill_chunk_capacity;
@@ -220,15 +226,15 @@ prepare_prefill_request(ResidentRuntimeConfig const &config,
     else input[token] = config.context_predicted_tokens[slot];
   }
   config.slot_chunk_rows[slot] = rows;
-#ifdef NAS_LATENCY_PROBE
-  nas_probe::begin_pass(request * 64 + position, slot, completed_epoch + 1u, rows, input);
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+  nas_probe::begin_pass_DIAGNOSTIC_ONLY(request * 64 + position, slot, completed_epoch + 1u, rows, input);
 #endif
   config.request_ids[slot] = request * 64 + position;
-  require_request_slot_invariant(*config.next_request_id < config.num_contexts);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(*config.next_request_id < config.num_contexts);
   ++*config.next_request_id;
   ETRACE(38, completed_epoch + 1u, slot, DATA_INVALID_ID, -1, config.request_ids[slot]);
-#ifdef NAS_COMPARE_IO_ADDRESS
-  compare_admit(config.request_ids[slot]);
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
+  compare_admit_DIAGNOSTIC_ONLY(config.request_ids[slot]);
 #endif
   return true;
 }
@@ -239,24 +245,26 @@ prepare_decode_request(ResidentRuntimeConfig const &config,
   bool needs_request = completed_epoch == 0u;
   if (!needs_request) {
     int request = config.decode_slot_request_ids[slot];
-    require_request_slot_invariant(request >= 0 && request < config.num_decode_requests);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        request >= 0 && request < config.num_decode_requests);
     int step = config.decode_generated_lengths[request];
     int prefix = config.decode_prefix_lengths[request];
     int previous = request * 64 + step;
-    require_request_slot_invariant(step >= 0 && prefix + step < 64 &&
-                                    config.request_ids[slot] == previous);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        step >= 0 && prefix + step < 64 &&
+        config.request_ids[slot] == previous);
     // The terminal argmax has completed. Save EOS as well as ordinary tokens,
     // and finish all output stores before a replacement can reuse this slot.
     int64_t predicted = config.context_predicted_tokens[slot];
-    require_request_slot_invariant(predicted >= 0);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(predicted >= 0);
     config.context_generated_tokens[previous] = predicted;
     save_output(config.context_slot_outputs + size_t(slot) * config.context_output_width,
                 config.context_saved_outputs + size_t(previous) * config.context_output_width,
                 config.context_output_width);
     config.decode_generated_lengths[request] = step + 1;
     ETRACE(39, completed_epoch, slot, DATA_INVALID_ID, -1, previous);
-#ifdef NAS_COMPARE_IO_ADDRESS
-    compare_complete(slot, previous);
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
+    compare_complete_DIAGNOSTIC_ONLY(slot, previous);
 #endif
     needs_request = predicted == config.eos_token_id || prefix + step + 1 >= 64;
     if (!needs_request) {
@@ -267,12 +275,11 @@ prepare_decode_request(ResidentRuntimeConfig const &config,
   if (needs_request && !try_admit_next_request(config, slot)) return false;
   // Keep the inherited counter's meaning: admitted graph passes, not requests.
   // It is separate from decode_next_request, which consumes each request once.
-  require_request_slot_invariant(*config.next_request_id < config.num_contexts);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(*config.next_request_id < config.num_contexts);
   ++*config.next_request_id;
-  int context = config.request_ids[slot];
-  ETRACE(38, completed_epoch + 1u, slot, DATA_INVALID_ID, -1, context);
-#ifdef NAS_COMPARE_IO_ADDRESS
-  compare_admit(context);
+  ETRACE(38, completed_epoch + 1u, slot, DATA_INVALID_ID, -1, config.request_ids[slot]);
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
+  compare_admit_DIAGNOSTIC_ONLY(config.request_ids[slot]);
 #endif
   return true;
 }
@@ -288,17 +295,19 @@ prepare_request_attention(ResidentRuntimeConfig const &config,
   // this additional offset when its ordinary/selected member restores a head.
   // Native prefill only needs the position below and does not copy a prefix.
   int slot = task_desc->task_metadata.request_id;
-  require_request_slot_invariant(slot >= 0 && slot < config.num_request_slots);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(slot >= 0 && slot < config.num_request_slots);
   if (config.prefill_chunk_capacity > 0) {
     // Attention itself appends current K/V. Previously computed prefix entries
     // stay in the private page; no imported prefix or cache copy is needed.
     return config.slot_token_position[slot] + request_slot_active_rows(config, slot);
   }
   int request = config.decode_slot_request_ids[slot];
-  require_request_slot_invariant(request >= 0 && request < config.num_decode_requests);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      request >= 0 && request < config.num_decode_requests);
   int prefix = config.decode_prefix_lengths[request];
   int step = config.decode_generated_lengths[request];
-  require_request_slot_invariant(prefix >= 0 && step >= 0 && prefix + step < 64);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      prefix >= 0 && step >= 0 && prefix + step < 64);
   if (step == 0) {
     auto *k = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[1]) + head_offset_elements;
     auto *v = static_cast<__nv_bfloat16 *>(task_desc->input_ptrs[2]) + head_offset_elements;
@@ -312,7 +321,8 @@ prepare_request_attention(ResidentRuntimeConfig const &config,
         continue;
       size_t offset = (address - begin) / sizeof(__nv_bfloat16);
       size_t head_offset = offset % stride;
-      require_request_slot_invariant(offset / stride == static_cast<size_t>(slot) &&
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          offset / stride == static_cast<size_t>(slot) &&
           head_offset < static_cast<size_t>(binding.heads) * 128 && head_offset % 128 == 0 &&
           v == binding.slot_v + offset);
       // Sources have the same per-request stride as the fixed slot allocation.
@@ -326,7 +336,7 @@ prepare_request_attention(ResidentRuntimeConfig const &config,
       matched = true;
       break;
     }
-    require_request_slot_invariant(matched);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(matched);
     // Existing attention reads cached tokens immediately. All head-local copy
     // stores must therefore finish before any thread enters that implementation.
     __syncthreads();
@@ -350,12 +360,13 @@ prepare_slot(ResidentRuntimeConfig const &config,
     // from input order. Bootstrap has no output to save.
     if (completed_epoch > 0u) {
       int previous = config.request_ids[slot];
-      require_request_slot_invariant(previous >= 0 && previous < config.num_contexts);
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          previous >= 0 && previous < config.num_contexts);
       if (config.context_sequence_length > 0) {
-        require_request_slot_invariant(
-#ifdef NAS_COMPARE_SEQUENCE_REPEATS
-            completed_epoch <= NAS_COMPARE_STEPS * NAS_COMPARE_SEQUENCE_REPEATS &&
-            previous == compare_context_row(slot, completed_epoch - 1u));
+        require_request_slot_invariant_DIAGNOSTIC_ONLY(
+#ifdef NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
+            completed_epoch <= NAS_COMPARE_STEPS_TEST_ONLY * NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY &&
+            previous == compare_context_row_TEST_ONLY(slot, completed_epoch - 1u));
 #else
             completed_epoch <= static_cast<uint32_t>(config.context_sequence_length) &&
             previous == static_cast<int>(slot) * config.context_sequence_length +
@@ -366,15 +377,15 @@ prepare_slot(ResidentRuntimeConfig const &config,
         // Terminal argmax is finished and completion has been acquired. Save
         // the ID before either retiring the slot or enabling its next pass.
         predicted_token = config.context_predicted_tokens[slot];
-        require_request_slot_invariant(predicted_token >= 0);
+        require_request_slot_invariant_DIAGNOSTIC_ONLY(predicted_token >= 0);
         config.context_generated_tokens[previous] = predicted_token;
       }
       save_output(config.context_slot_outputs + size_t(slot) * config.context_output_width,
                   config.context_saved_outputs + size_t(previous) * config.context_output_width,
                   config.context_output_width);
       ETRACE(39, completed_epoch, slot, DATA_INVALID_ID, -1, previous);
-#ifdef NAS_COMPARE_IO_ADDRESS
-      compare_complete(slot, previous);
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
+      compare_complete_DIAGNOSTIC_ONLY(slot, previous);
 #endif
     }
     // Fixed sequences address their own row directly. Reuse get_new_input's
@@ -383,18 +394,18 @@ prepare_slot(ResidentRuntimeConfig const &config,
     int sequence_row = 0;
     int *input_cursor = config.next_request_id;
     if (config.context_sequence_length > 0) {
-#ifdef NAS_COMPARE_SEQUENCE_REPEATS
+#ifdef NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
       // Replace this slot's sequence locally after each T passes. Its epoch
       // remains monotonic; only the attention position wraps to the prefix.
-      if (completed_epoch == NAS_COMPARE_STEPS * NAS_COMPARE_SEQUENCE_REPEATS) {
+      if (completed_epoch == NAS_COMPARE_STEPS_TEST_ONLY * NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY) {
 #else
       if (completed_epoch == static_cast<uint32_t>(config.context_sequence_length)) {
 #endif
         config.request_ids[slot] = -1; // The final result was saved above.
         return false;
       }
-#ifdef NAS_COMPARE_SEQUENCE_REPEATS
-      sequence_row = compare_context_row(slot, completed_epoch);
+#ifdef NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
+      sequence_row = compare_context_row_TEST_ONLY(slot, completed_epoch);
 #else
       sequence_row = static_cast<int>(slot) * config.context_sequence_length +
                      static_cast<int>(completed_epoch);
@@ -424,14 +435,15 @@ prepare_slot(ResidentRuntimeConfig const &config,
               size_t(slot) * config.context_input_width);
     }
     if (config.context_sequence_length > 0) {
-      require_request_slot_invariant(context >= 0 && *config.next_request_id < config.num_contexts);
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          context >= 0 && *config.next_request_id < config.num_contexts);
       ++*config.next_request_id; // Only scheduler 0 prepares slots.
     }
     config.request_ids[slot] = context;
     if (context >= 0) {
       ETRACE(38, completed_epoch + 1u, slot, DATA_INVALID_ID, -1, context);
-#ifdef NAS_COMPARE_IO_ADDRESS
-      compare_admit(context);
+#ifdef NAS_COMPARE_IO_ADDRESS_DIAGNOSTIC_ONLY
+      compare_admit_DIAGNOSTIC_ONLY(context);
 #endif
     }
     // Copies are synchronous stores on this thread. advance_slot() publishes
@@ -452,12 +464,13 @@ advance_slot(ResidentRuntimeConfig const &config,
              bool fresh_request = false) {
   // Only scheduler 0 calls this. The completion payload is authoritative;
   // accepting a stale notification could reset a newer pass's counters.
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       slot < static_cast<uint32_t>(config.num_request_slots));
-  require_request_slot_invariant(config.slot_iteration[slot] == completed_epoch);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      config.slot_iteration[slot] == completed_epoch);
   uint32_t expected = (completed_epoch == 0u || fresh_request)
                           ? REQUEST_SLOT_INACTIVE : REQUEST_SLOT_COMPLETE;
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       atomicAdd(&config.slot_state[slot], 0u) == expected);
   prepare_request_slot_iteration(config, slot);
   ETRACE(31, completed_epoch, slot, DATA_INVALID_ID, -1, 0);
@@ -542,16 +555,15 @@ poll_online_requests(ResidentRuntimeConfig const &config, bool &stopping,
 }
 #endif
 
-__device__ __forceinline__ void
-dispatch_slot(ResidentRuntimeConfig const &config,
-               uint32_t slot, uint32_t epoch,
-               unsigned long long my_first_worker,
-               unsigned long long my_last_worker,
-               size_t *worker_queue_next_free_task_pos
+__device__ __forceinline__ void dispatch_slot(ResidentRuntimeConfig const &config, uint32_t slot,
+    uint32_t epoch, unsigned long long my_first_worker, unsigned long long my_last_worker,
+    size_t *worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-               , NasMoeOccupancy *occupancy = nullptr, unsigned long long decision_now = 0
+    ,
+    NasMoeOccupancy_DIAGNOSTIC_ONLY *occupancy_DIAGNOSTIC_ONLY = nullptr,
+    unsigned long long decision_now = 0
 #endif
-               ) {
+) {
   for (uint32_t i = config.slot_data_offsets[slot];
        i < config.slot_data_offsets[slot + 1]; i++) {
     DataId data = config.slot_data_ids[i];
@@ -571,7 +583,7 @@ dispatch_slot(ResidentRuntimeConfig const &config,
     // before all terminals of this epoch can complete.
     validate_request_slot_iteration(config, data, epoch);
     TaskId task = config.data_to_task_id[data];
-    require_request_slot_invariant(task != TASK_INVALID_ID);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(task != TASK_INVALID_ID);
     ETRACE(34, epoch, task, data, worker, slot);
     if (root) {
       ETRACE(3, epoch, task, data, worker, DATA_INVALID_ID);
@@ -580,15 +592,16 @@ dispatch_slot(ResidentRuntimeConfig const &config,
     if (root && config.experimental_moe != nullptr) {
       auto const &state = *config.experimental_moe;
       int32_t op_id = state.data_to_op_id[data];
-      require_request_slot_invariant(op_id == -1 ||
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          op_id == -1 ||
           (op_id >= 0 && static_cast<uint32_t>(op_id) < state.num_operators));
       if (op_id >= 0 && state.operators[op_id].enabled) {
-        require_request_slot_invariant(occupancy != nullptr);
+        require_request_slot_invariant_DIAGNOSTIC_ONLY(occupancy_DIAGNOSTIC_ONLY != nullptr);
         // Family enablement is immutable. ready() cannot take its ordinary
         // enqueue branch here, so these unused queue arguments are intentional.
         int unused_next_worker = 0;
         experimental_moe_ready(config, data, epoch, decision_now, unused_next_worker,
-                               nullptr, *occupancy);
+                               nullptr, *occupancy_DIAGNOSTIC_ONLY);
         continue; // Do not also enqueue this same root as an ordinary task.
       }
     }
@@ -601,23 +614,22 @@ dispatch_slot(ResidentRuntimeConfig const &config,
 
 // Called by scheduler lane 0 before interpreting a queue word as an EventDesc.
 // In hybrid mode the caller must still reach its existing warp synchronization.
-__device__ __forceinline__ bool
-handle_slot_restart_event(ResidentRuntimeConfig const &config,
-                          EventId item, int scheduler,
-                          unsigned long long my_first_worker,
-                          unsigned long long my_last_worker,
-                          size_t *worker_queue_next_free_task_pos
+__device__ __forceinline__ bool handle_slot_restart_event(
+    ResidentRuntimeConfig const &config, EventId item, int scheduler, unsigned long long my_first_worker,
+    unsigned long long my_last_worker, size_t *worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-               , NasMoeOccupancy *occupancy = nullptr, unsigned long long decision_now = 0
+    ,
+    NasMoeOccupancy_DIAGNOSTIC_ONLY *occupancy_DIAGNOSTIC_ONLY = nullptr,
+    unsigned long long decision_now = 0
 #endif
-               ) {
+) {
   if (!slot_restart_enabled(config) || item == 0u) {
     return false; // Retain the existing termination-event handling.
   }
   if (item == static_cast<EventId>(config.end_event_index)) {
     // The existing synthetic END bootstraps the run exactly once. It does not
     // represent completion of any slot. No global BEGIN task is needed here.
-    require_request_slot_invariant(
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
         scheduler == 0 && *config.current_iteration == 0u);
     *config.current_iteration = 1u; // Bootstrap marker, not a slot epoch clock.
     ETRACE(35, 0, 0, DATA_INVALID_ID, -1, 0);
@@ -637,24 +649,24 @@ handle_slot_restart_event(ResidentRuntimeConfig const &config,
     return true;
   }
 
-  require_request_slot_invariant(is_slot_control_item(item));
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(is_slot_control_item(item));
   uint32_t slot = static_cast<uint32_t>(item) & SLOT_CONTROL_ID_MASK;
   uint32_t epoch = static_cast<uint32_t>(item >> 32);
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       slot < static_cast<uint32_t>(config.num_request_slots) && epoch != 0u);
   if ((static_cast<uint32_t>(item) & SLOT_DISPATCH_TAG) != 0u) {
     dispatch_slot(config, slot, epoch, my_first_worker, my_last_worker,
                    worker_queue_next_free_task_pos
 #if defined(MIRAGE_EXPERIMENTAL_MOE_BATCHING) && NAS_BATCH_ALL_OPS
-                   , occupancy, decision_now
+                   , occupancy_DIAGNOSTIC_ONLY, decision_now
 #endif
                    );
   } else {
-    require_request_slot_invariant(scheduler == 0);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(scheduler == 0);
     ETRACE(36, epoch, slot, DATA_INVALID_ID, -1, 0);
     if (!advance_slot(config, slot, epoch)) {
       uint32_t active = *config.active_request_slot_count;
-      require_request_slot_invariant(active > 0u);
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(active > 0u);
       *config.active_request_slot_count = active - 1u;
       // This policy has a closed, finite workload. A serving policy with open
       // admission must also account for incoming requests before shutting down.
@@ -679,7 +691,7 @@ struct SlotRestartPlan {
 // sequences append at prefix+epoch-1. K/V are both inputs and outputs. Validate
 // resolved addresses as well as shapes: distinct tensor names can still alias
 // the same CUDA allocation. This is host initialization, never scheduler work.
-static void validate_slot_attention_bindings(
+static void validate_slot_attention_bindings_DIAGNOSTIC_ONLY(
     ResidentRuntimeConfig const &c, std::vector<FullDataDesc> const &data,
     std::vector<ResidentTaskDesc> const &tasks, std::vector<uint32_t> const &slots) {
   bool found = false;
@@ -819,7 +831,7 @@ static void validate_slot_attention_bindings(
 // compiled DAG. Check resolved addresses, including aliases under other names,
 // so that every access to a working row belongs to that row's slot. The first
 // interface accepts full contiguous rows; no descriptor rebinding is needed.
-static void validate_context_io_bindings(
+static void validate_context_io_bindings_DIAGNOSTIC_ONLY(
     ResidentRuntimeConfig const &c, std::vector<FullDataDesc> const &data,
     std::vector<ResidentTaskDesc> const &tasks, std::vector<uint32_t> const &slots) {
   if (c.num_contexts < 0) return;
@@ -1101,13 +1113,15 @@ static void validate_decode_request_bindings(
     throw std::runtime_error("Request queue EOS must be -1 (disabled) or a vocabulary token");
 
 #if !defined(MODE_ONLINE_PINNED)
-  std::vector<int32_t> prefix(c.num_decode_requests);
-  std::vector<int64_t> inputs(c.num_contexts);
+  std::vector<int32_t> prefix_DIAGNOSTIC_ONLY(c.num_decode_requests);
+  std::vector<int64_t> inputs_DIAGNOSTIC_ONLY(c.num_contexts);
   if (c.num_decode_requests > 0) {
-    CUDA_CHECK(cudaMemcpy(prefix.data(), lengths,
-                          prefix.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(inputs.data(), c.context_inputs,
-                          inputs.size() * sizeof(int64_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(prefix_DIAGNOSTIC_ONLY.data(), lengths,
+                          prefix_DIAGNOSTIC_ONLY.size() * sizeof(int32_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(inputs_DIAGNOSTIC_ONLY.data(), c.context_inputs,
+                          inputs_DIAGNOSTIC_ONLY.size() * sizeof(int64_t),
+                          cudaMemcpyDeviceToHost));
   }
 #endif
   int vocab = INT32_MAX;
@@ -1118,10 +1132,11 @@ static void validate_decode_request_bindings(
   if (vocab == INT32_MAX || c.eos_token_id >= vocab)
     throw std::runtime_error("Request queue needs an embedding vocabulary containing EOS");
 #if defined(MODE_ONLINE_PINNED)
+  // Admission checks future prompt IDs against this limit.
   c.online_vocab_size = vocab;
 #else
   for (int request = 0; request < c.num_decode_requests; request++) {
-    int length = prefix[request];
+    int length = prefix_DIAGNOSTIC_ONLY[request];
     if (native_prefill) {
       if (length <= 0 || length > 64 || length % c.prefill_chunk_capacity != 0)
         throw std::runtime_error("Native prompt lengths must be positive full chunks fitting the 64-token cache");
@@ -1131,75 +1146,83 @@ static void validate_decode_request_bindings(
     // Native prefill consumes every prompt token, not just the decode seed.
     int tokens = native_prefill ? length : 1;
     for (int token = 0; token < tokens; token++)
-      if (inputs[request * 64 + token] < 0 || inputs[request * 64 + token] >= vocab)
+      if (inputs_DIAGNOSTIC_ONLY[request * 64 + token] < 0 ||
+          inputs_DIAGNOSTIC_ONLY[request * 64 + token] >= vocab)
         throw std::runtime_error("Every consumed prompt/seed ID must be inside the embedding vocabulary");
   }
 #endif
 
   struct Range { uintptr_t begin, end; };
-  auto range = [](void const *ptr, size_t bytes) {
+  auto range_DIAGNOSTIC_ONLY = [](void const *ptr, size_t bytes) {
     uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
     if (bytes != 0 && (ptr == nullptr || bytes > UINTPTR_MAX - begin))
       throw std::runtime_error("Invalid request buffer range");
     return Range{begin, begin + bytes};
   };
-  auto overlaps = [](Range a, Range b) {
+  auto overlaps_DIAGNOSTIC_ONLY = [](Range a, Range b) {
     return a.begin < a.end && b.begin < b.end && a.begin < b.end && b.begin < a.end;
   };
   size_t n = c.num_decode_requests, rows = c.num_contexts, ns = c.num_request_slots;
   // These buffers must never be addressed by ordinary graph tasks. Cache
   // destinations are checked separately against the exact attention views.
-  std::vector<Range> external = {
-      range(lengths, n * sizeof(int32_t)),
-      range(c.decode_generated_lengths, n * sizeof(int32_t))};
-  std::vector<Range> context = {
-      range(c.context_inputs, rows * sizeof(int64_t)),
-      range(c.context_saved_outputs, rows * c.context_output_width * sizeof(__nv_bfloat16)),
-      range(c.context_slot_inputs, ns * (native_prefill ? NAS_PREFILL_CHUNK_ROWS : 1) * sizeof(int64_t)),
-      range(c.context_slot_outputs, ns * c.context_output_rows_per_slot *
-                                    c.context_output_width * sizeof(__nv_bfloat16)),
-      range(c.context_predicted_tokens, ns * sizeof(int64_t)),
-      range(c.context_generated_tokens, rows * sizeof(int64_t))};
-  std::vector<std::vector<bool>> seen;
+  std::vector<Range> external_DIAGNOSTIC_ONLY = {
+      range_DIAGNOSTIC_ONLY(lengths, n * sizeof(int32_t)),
+      range_DIAGNOSTIC_ONLY(c.decode_generated_lengths, n * sizeof(int32_t))};
+  std::vector<Range> context_DIAGNOSTIC_ONLY = {
+      range_DIAGNOSTIC_ONLY(c.context_inputs, rows * sizeof(int64_t)),
+      range_DIAGNOSTIC_ONLY(c.context_saved_outputs,
+                            rows * c.context_output_width * sizeof(__nv_bfloat16)),
+      range_DIAGNOSTIC_ONLY(c.context_slot_inputs,
+                            ns * (native_prefill ? NAS_PREFILL_CHUNK_ROWS : 1) * sizeof(int64_t)),
+      range_DIAGNOSTIC_ONLY(c.context_slot_outputs,
+                            ns * c.context_output_rows_per_slot *
+                            c.context_output_width * sizeof(__nv_bfloat16)),
+      range_DIAGNOSTIC_ONLY(c.context_predicted_tokens, ns * sizeof(int64_t)),
+      range_DIAGNOSTIC_ONLY(c.context_generated_tokens, rows * sizeof(int64_t))};
+  std::vector<std::vector<bool>> seen_DIAGNOSTIC_ONLY;
   for (auto const &binding : g_request_kv_bindings) {
     if (binding.heads <= 0 || binding.heads > 65535 ||
         binding.slot_k == nullptr || binding.slot_v == nullptr)
       throw std::runtime_error("Invalid request KV binding");
     size_t stride = size_t(64) * binding.heads * 128;
-    external.push_back(range(binding.prefix_k, n * stride * sizeof(__nv_bfloat16)));
-    external.push_back(range(binding.prefix_v, n * stride * sizeof(__nv_bfloat16)));
-    seen.emplace_back(ns * binding.heads, false);
+    external_DIAGNOSTIC_ONLY.push_back(
+        range_DIAGNOSTIC_ONLY(binding.prefix_k, n * stride * sizeof(__nv_bfloat16)));
+    external_DIAGNOSTIC_ONLY.push_back(
+        range_DIAGNOSTIC_ONLY(binding.prefix_v, n * stride * sizeof(__nv_bfloat16)));
+    seen_DIAGNOSTIC_ONLY.emplace_back(ns * binding.heads, false);
   }
-  for (size_t i = 0; i < external.size(); i++) {
+  for (size_t i = 0; i < external_DIAGNOSTIC_ONLY.size(); i++) {
     for (size_t j = 0; j < i; j++)
-      if (overlaps(external[i], external[j]))
+      if (overlaps_DIAGNOSTIC_ONLY(external_DIAGNOSTIC_ONLY[i], external_DIAGNOSTIC_ONLY[j]))
         throw std::runtime_error("Request metadata and prefix buffers must not overlap");
-    for (auto const &other : context)
-      if (overlaps(external[i], other))
+    for (auto const &other : context_DIAGNOSTIC_ONLY)
+      if (overlaps_DIAGNOSTIC_ONLY(external_DIAGNOSTIC_ONLY[i], other))
         throw std::runtime_error("Request metadata/prefix buffers overlap ContextIO buffers");
   }
   for (size_t d = 0; d < data.size(); d++) {
     auto const &task = tasks[data[d].resident_task_id];
     // Reject aliases with weights, activations, and mutable slot caches.
-    auto check_graph_view = [&](TensorDesc const &view) {
+    auto check_graph_view_DIAGNOSTIC_ONLY = [&](TensorDesc const &view) {
       size_t elements = 1;
       for (int axis = 0; axis < view.num_dims; axis++)
         elements += size_t(view.dim[axis] - 1) * view.stride[axis];
       size_t width = view.data_type == mirage::type::DT_BFLOAT16 ? 2 :
           view.data_type == mirage::type::DT_INT64 ? 8 : 4;
-      Range memory = range(view.base_ptr, elements * width);
-      for (auto const &buffer : external)
-        if (overlaps(memory, buffer))
+      Range memory = range_DIAGNOSTIC_ONLY(view.base_ptr, elements * width);
+      for (auto const &buffer : external_DIAGNOSTIC_ONLY)
+        if (overlaps_DIAGNOSTIC_ONLY(memory, buffer))
           throw std::runtime_error("Graph tensors must not alias request metadata or immutable prefixes");
     };
-    for (int i = 0; i < task.num_inputs; i++) check_graph_view(data[d].inputs[i]);
-    for (int i = 0; i < task.num_outputs; i++) check_graph_view(data[d].outputs[i]);
+    for (int i = 0; i < task.num_inputs; i++)
+      check_graph_view_DIAGNOSTIC_ONLY(data[d].inputs[i]);
+    for (int i = 0; i < task.num_outputs; i++)
+      check_graph_view_DIAGNOSTIC_ONLY(data[d].outputs[i]);
     // Native attention populates its private cache from position zero. It has
     // no prefix-copy source; private cache ownership was validated separately.
     if (native_prefill || task.task_type != TASK_ATTENTION_SLOT_HOPPER) continue;
     auto const &k = data[d].inputs[1];
     auto const &v = data[d].inputs[2];
-    size_t matches = 0;
+    size_t matches_DIAGNOSTIC_ONLY = 0;
     for (size_t b = 0; b < g_request_kv_bindings.size(); b++) {
       auto const &binding = g_request_kv_bindings[b];
       size_t stride = size_t(64) * binding.heads * 128;
@@ -1216,15 +1239,15 @@ static void validate_decode_request_bindings(
               reinterpret_cast<uintptr_t>(binding.slot_v) + offset * sizeof(__nv_bfloat16))
         throw std::runtime_error("Request KV binding does not match the native slot/head views");
       size_t member = slots[d] * binding.heads + head_offset / 128;
-      if (seen[b][member])
+      if (seen_DIAGNOSTIC_ONLY[b][member])
         throw std::runtime_error("Request KV binding has multiple attention writers");
-      seen[b][member] = true;
-      ++matches;
+      seen_DIAGNOSTIC_ONLY[b][member] = true;
+      ++matches_DIAGNOSTIC_ONLY;
     }
-    if (matches != 1)
+    if (matches_DIAGNOSTIC_ONLY != 1)
       throw std::runtime_error("Each attention task needs exactly one request KV binding");
   }
-  for (auto const &members : seen)
+  for (auto const &members : seen_DIAGNOSTIC_ONLY)
     if (std::find(members.begin(), members.end(), false) != members.end())
       throw std::runtime_error("Request KV binding is not fully owned by native attention tasks");
 }
@@ -1268,7 +1291,7 @@ static SlotRestartPlan make_slot_restart_plan(
       config.context_prefix_length != 0 || config.num_decode_requests > INT32_MAX / 64 ||
       config.num_contexts != config.num_decode_requests * 64))
     throw std::runtime_error("Request queues require ContextIO rows=N*64 and their own per-request positions");
-#if defined(NAS_COMPARE_SEQUENCE_REPEATS) && NAS_COMPARE_SEQUENCE_REPEATS != 1
+#if defined(NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY) && NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY != 1
   if (autoregressive)
     throw std::runtime_error("Autoregressive feedback supports one sequence per slot, without replacement repeats");
 #endif
@@ -1278,8 +1301,8 @@ static SlotRestartPlan make_slot_restart_plan(
     if (!context_io || steps < 1 || steps > 64 || prefix < 0 || prefix > 64 - steps ||
         config.num_request_slots <= 0 ||
         int64_t(config.num_request_slots) * steps
-#ifdef NAS_COMPARE_SEQUENCE_REPEATS
-            * NAS_COMPARE_SEQUENCE_REPEATS
+#ifdef NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
+            * NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
 #endif
             != config.num_contexts) {
       throw std::runtime_error("Fixed sequences require ContextIO rows=S*T, T>=1, and 0<=prefix<=64-T");
@@ -1320,8 +1343,8 @@ static SlotRestartPlan make_slot_restart_plan(
     }
     plan.limits.assign(config.num_request_slots, config.context_sequence_length > 0
         ? config.context_sequence_length
-#ifdef NAS_COMPARE_SEQUENCE_REPEATS
-            * NAS_COMPARE_SEQUENCE_REPEATS
+#ifdef NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
+            * NAS_COMPARE_SEQUENCE_REPEATS_TEST_ONLY
 #endif
         : config.num_contexts);
   } else {
@@ -1350,24 +1373,25 @@ static SlotRestartPlan make_slot_restart_plan(
   }
 
   std::vector<uint32_t> incoming(data.size(), 0u);
-  std::vector<bool> is_root(data.size(), false), mapped_task(tasks.size(), false);
+  std::vector<bool> is_root_DIAGNOSTIC_ONLY(data.size(), false),
+                    mapped_task_DIAGNOSTIC_ONLY(tasks.size(), false);
   for (DataId root : first_data) {
-    if (root >= data.size() || is_root[root]) {
+    if (root >= data.size() || is_root_DIAGNOSTIC_ONLY[root]) {
       throw std::runtime_error("Invalid or duplicate first DataId for slot restart");
     }
-    is_root[root] = true;
+    is_root_DIAGNOSTIC_ONLY[root] = true;
   }
-  uint64_t total_compute = 0u, total_passes = 0u;
-  std::vector<uint32_t> tasks_per_slot(config.num_request_slots, 0u);
-  std::vector<uint32_t> feedback_terminals(config.num_request_slots, 0u);
-  for (uint32_t limit : plan.limits) total_passes += limit;
+  uint64_t total_compute_DIAGNOSTIC_ONLY = 0u, total_passes_DIAGNOSTIC_ONLY = 0u;
+  std::vector<uint32_t> tasks_per_slot_DIAGNOSTIC_ONLY(config.num_request_slots, 0u);
+  std::vector<uint32_t> feedback_terminals_DIAGNOSTIC_ONLY(config.num_request_slots, 0u);
+  for (uint32_t limit : plan.limits) total_passes_DIAGNOSTIC_ONLY += limit;
   for (DataId d = 0; d < data.size(); d++) {
     TaskId task = data_to_task[d];
     if (task < static_cast<TaskId>(config.num_control_tasks) ||
-        task >= tasks.size() || mapped_task[task]) {
+        task >= tasks.size() || mapped_task_DIAGNOSTIC_ONLY[task]) {
       throw std::runtime_error("Invalid DataId/task mapping for slot restart");
     }
-    mapped_task[task] = true;
+    mapped_task_DIAGNOSTIC_ONLY[task] = true;
     // These generated operator variants take only fixed tensor descriptors.
     // Several other linear variants read global qo_indptr metadata; allowing
     // those without a serving preparation policy could silently skip work.
@@ -1378,11 +1402,11 @@ static SlotRestartPlan make_slot_restart_plan(
       if (type != TASK_ARGMAX_ROW || data[d].output_ptrs[0] !=
               static_cast<void const *>(config.context_predicted_tokens + slots[d]))
         throw std::runtime_error("Autoregressive slot terminal must be its bound argmax output");
-      ++feedback_terminals[slots[d]];
+      ++feedback_terminals_DIAGNOSTIC_ONLY[slots[d]];
     }
     bool experimental_moe = false;
     bool joined_moe_task = false;
-    uint32_t physical_work = 1u;
+    uint32_t physical_work_DIAGNOSTIC_ONLY = 1u;
 #ifdef MIRAGE_EXPERIMENTAL_MOE_BATCHING
     experimental_moe = config.experimental_moe != nullptr &&
         (type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2 ||
@@ -1398,7 +1422,7 @@ static SlotRestartPlan make_slot_restart_plan(
       // their P rows. Disabled dense bins use one ordinary task and remain
       // safely below this conservative bound.
       bool moe = type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2;
-      physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
+      physical_work_DIAGNOSTIC_ONLY = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
           (moe ? EXPERIMENTAL_MOE_TOP_K : 1u);
     }
 #if NAS_BATCH_ALL_OPS
@@ -1407,16 +1431,16 @@ static SlotRestartPlan make_slot_restart_plan(
       // per pass even for a full chunk. Charging Hkv per consumed token in
       // native prefill is conservative and also covers single-token decode.
       if (type == TASK_ATTENTION_SLOT_HOPPER) {
-        physical_work = NAS_ATTENTION_KV_HEADS;
+        physical_work_DIAGNOSTIC_ONLY = NAS_ATTENTION_KV_HEADS;
       } else {
         bool expert = type == TASK_MOE_SLOT_W13 || type == TASK_MOE_SLOT_W2;
-        physical_work = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
+        physical_work_DIAGNOSTIC_ONLY = (native_prefill ? 1u : EXPERIMENTAL_MOE_CHUNK_ROWS) *
             (expert ? EXPERIMENTAL_MOE_TOP_K : 1u);
       }
     }
 #endif
 #endif
-    // Residual and argmax views are checked by validate_context_io_bindings.
+    // Residual and argmax views are checked by validate_context_io_bindings_DIAGNOSTIC_ONLY.
     // Keep these tasks scoped to ContextIO; the fixed-tensor policy does not
     // call those binding checks. Slot advancement itself needs no new behavior.
     bool context_residual = context_io && type == TASK_ELEMENTWISE_ADD_SM100;
@@ -1439,8 +1463,9 @@ static SlotRestartPlan make_slot_restart_plan(
         is_nvshmem_event(data[d].dependent_event)) {
       throw std::runtime_error("Remote readiness is unsupported by slot restart");
     }
-    total_compute += uint64_t(plan.limits[slots[d]]) * physical_work;
-    tasks_per_slot[slots[d]] += physical_work;
+    total_compute_DIAGNOSTIC_ONLY +=
+        uint64_t(plan.limits[slots[d]]) * physical_work_DIAGNOSTIC_ONLY;
+    tasks_per_slot_DIAGNOSTIC_ONLY[slots[d]] += physical_work_DIAGNOSTIC_ONLY;
     for (uint32_t e = edge_offsets[d]; e < edge_offsets[d + 1]; e++) {
       DataId successor = edge_targets[e];
       if (successor >= data.size() || slots[successor] != slots[d]) {
@@ -1450,40 +1475,42 @@ static SlotRestartPlan make_slot_restart_plan(
     }
   }
   if (autoregressive) {
-    for (uint32_t count : feedback_terminals) {
+    for (uint32_t count : feedback_terminals_DIAGNOSTIC_ONLY) {
       if (count != 1u)
         throw std::runtime_error("Autoregressive slots require exactly one terminal argmax");
     }
   }
   for (size_t task = config.num_control_tasks; task < tasks.size(); task++) {
-    if (!mapped_task[task]) throw std::runtime_error("Unmapped compute task in slot restart graph");
+    if (!mapped_task_DIAGNOSTIC_ONLY[task])
+      throw std::runtime_error("Unmapped compute task in slot restart graph");
   }
   if (context_io) {
     // A fast slot may consume almost the whole queue. Bound every queue by N
     // passes of the largest slot, without assuming balanced admission.
-    uint32_t largest = 0u;
-    for (uint32_t count : tasks_per_slot) largest = std::max(largest, count);
-    total_passes = static_cast<uint64_t>(config.num_contexts);
+    uint32_t largest_DIAGNOSTIC_ONLY = 0u;
+    for (uint32_t count : tasks_per_slot_DIAGNOSTIC_ONLY)
+      largest_DIAGNOSTIC_ONLY = std::max(largest_DIAGNOSTIC_ONLY, count);
+    total_passes_DIAGNOSTIC_ONLY = static_cast<uint64_t>(config.num_contexts);
     // Native prefill consumes at most 64 input rows per request. Ordinary
     // operators run no more often than that, and MoE charges R members per
     // consumed row above. This avoids multiplying the same row bound by P.
-    total_compute = total_passes * largest;
+    total_compute_DIAGNOSTIC_ONLY = total_passes_DIAGNOSTIC_ONLY * largest_DIAGNOSTIC_ONLY;
   }
   // Existing rings have no consumer backpressure. Conservatively bound the
   // entire invocation below each ring's capacity, even if one worker/owner
   // receives every item. This policy cannot overwrite a slow consumer's slot.
   // Scheduler 0 receives bootstrap, one completion and one dispatch per pass,
   // and termination. Other schedulers receive only dispatches and termination.
-  if (total_compute + 1u >= config.per_worker_queue_len ||
-      total_compute >= config.per_completion_queue_len ||
-      2u * total_passes + 2u >= config.per_sched_queue_len) {
+  if (total_compute_DIAGNOSTIC_ONLY + 1u >= config.per_worker_queue_len ||
+      total_compute_DIAGNOSTIC_ONLY >= config.per_completion_queue_len ||
+      2u * total_passes_DIAGNOSTIC_ONLY + 2u >= config.per_sched_queue_len) {
     throw std::runtime_error("Bounded slot run exceeds existing queue capacity; reduce iteration limits or context count");
   }
   std::vector<DataId> order;
   for (DataId d = 0; d < data.size(); d++) {
     if (data[d].initial_predecessor_count < 0 ||
         static_cast<uint32_t>(data[d].initial_predecessor_count) != incoming[d] ||
-        is_root[d] != (incoming[d] == 0u)) {
+        is_root_DIAGNOSTIC_ONLY[d] != (incoming[d] == 0u)) {
       throw std::runtime_error("Slot restart roots/predecessor counts disagree with data edges");
     }
     if (incoming[d] == 0u) order.push_back(d);

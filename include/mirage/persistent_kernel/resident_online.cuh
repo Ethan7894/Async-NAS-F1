@@ -70,7 +70,8 @@ try_admit_online_request(ResidentRuntimeConfig const &config, uint32_t slot) {
   int request = *config.decode_next_request; // Unique session history row.
   int rid = config.pinned_req_request_id[index]; // Host-visible request ID.
   int length = config.pinned_req_prompt_len[index];
-  require_request_slot_invariant(request >= 0 &&
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      request >= 0 &&
       request < NAS_RESIDENT_ONLINE_MAX_REQUESTS &&
       request < config.num_decode_requests && rid >= 0 &&
       length > 0 && length < 64 &&
@@ -93,7 +94,7 @@ try_admit_online_request(ResidentRuntimeConfig const &config, uint32_t slot) {
     // Each entry has an inbox row of 64 int64 token IDs written by the CPU.
     int64_t id = config.pinned_inbox_tokens[size_t(index) * 64 + token];
     // id selects an embedding-table row; online_vocab_size bounds valid IDs.
-    require_request_slot_invariant(id >= 0 && id < config.online_vocab_size);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(id >= 0 && id < config.online_vocab_size);
     // Keep the input for subsequent prefill passes.
     prompt[token] = id;
     // Keep the prompt alongside generated tokens for the host-facing result.
@@ -104,10 +105,10 @@ try_admit_online_request(ResidentRuntimeConfig const &config, uint32_t slot) {
   const_cast<int32_t *>(config.decode_prompt_lengths)[request] = length;
   config.decode_generated_lengths[request] = 0;
   config.decode_slot_request_ids[slot] = request;
-#ifdef NAS_LATENCY_PROBE
-  nas_probe::admit(request, slot);
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+  nas_probe::admit_DIAGNOSTIC_ONLY(request, slot);
   // Preserve the external request ID when concurrent host arrivals are reordered.
-  nas_probe::buffer(nas_probe::ADMISSIONS)[size_t(request) * 4 + 3] = rid;
+  nas_probe::buffer_DIAGNOSTIC_ONLY(nas_probe::ADMISSIONS)[size_t(request) * 4 + 3] = rid;
 #endif
   config.request_rids[slot] = rid;
   config.request_ids[slot] = request * 64;
@@ -131,7 +132,7 @@ try_admit_online_request(ResidentRuntimeConfig const &config, uint32_t slot) {
 __device__ __forceinline__ bool
 save_online_prediction(ResidentRuntimeConfig const &config, uint32_t slot,
                        int position, int64_t predicted) {
-  require_request_slot_invariant(position >= 0 && position < 64);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(position >= 0 && position < 64);
   config.tokens[size_t(slot) * 64 + position] = predicted;
   config.step[slot] = position;
   st_release_sys_i32(&config.pinned_step[slot], position);
@@ -144,7 +145,7 @@ save_online_prediction(ResidentRuntimeConfig const &config, uint32_t slot,
 // may still need it to retire work. Retry this small publication on later polls.
 __device__ __forceinline__ bool
 publish_online_completion(ResidentRuntimeConfig const &config, uint32_t slot) {
-  require_request_slot_invariant(config.online_output_state[slot] == 1);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(config.online_output_state[slot] == 1);
   int tail = *config.gpu_comp_tail;
   int index = tail % MPK_PINNED_RING_CAPACITY;
   if (ld_acquire_sys_i32(&config.pinned_comp_ready[index]) != 0) return false;

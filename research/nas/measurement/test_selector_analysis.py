@@ -176,6 +176,25 @@ class DenseMeasurementConfiguration(unittest.TestCase):
         self.assertEqual(cases[-1][2], 'diagnostic_fifo_hot_dense_both')
         self.assertEqual(run_cases(variants[:1], ['none'], True)[0][2], 'control_fifo_hot_dense_none')
 
+    def test_diagnostic_flags_leave_the_policy_and_test_hooks_unchanged(self):
+        from measure import compile_options
+        args = SimpleNamespace(completion_budget=None, work_queue_capacity=1024,
+                               control_queue_capacity=512, task_capacity=64)
+        module = SimpleNamespace(get_compile_command=lambda: ['nvcc', 'source.cu'])
+        probe_DIAGNOSTIC_ONLY = SimpleNamespace(data_ptr=lambda: 123)
+        with tempfile.TemporaryDirectory() as tmp, patch(
+                'measure.importlib.import_module', return_value=module):
+            with compile_options(args, Path(tmp), None, 'control_fifo_hot'):
+                control = module.get_compile_command()
+            with compile_options(args, Path(tmp), probe_DIAGNOSTIC_ONLY, 'diagnostic_fifo_hot'):
+                diagnostic = module.get_compile_command()
+        extra = set(diagnostic) - set(control)
+        self.assertIn('-DNAS_LATENCY_ADDRESS_DIAGNOSTIC_ONLY=123ULL', extra)
+        self.assertIn('-DNAS_SELECTOR_BREAKDOWN_DIAGNOSTIC_ONLY=1', extra)
+        self.assertTrue(all(flag.split('=')[0].endswith('_DIAGNOSTIC_ONLY') for flag in extra))
+        self.assertEqual(control, [flag for flag in diagnostic if flag not in extra])
+        self.assertFalse(any('_TEST_ONLY' in flag for flag in diagnostic))
+
     def test_dense_output_label_does_not_change_selector_compile_flags(self):
         from measure import compile_options
         args = SimpleNamespace(completion_budget=16, work_queue_capacity=1024, control_queue_capacity=512)
@@ -193,10 +212,10 @@ class DenseMeasurementConfiguration(unittest.TestCase):
             self.assertIs(module.get_compile_command, original)
         self.assertIn('-DNAS_SELECTOR_FIFO=1', command)
         self.assertIn('-DNAS_FIFO_HOT_RECORDS=1', command)
-        cap = '-DNAS_INVESTIGATE_COMPLETION_BUDGET=16'
+        cap = '-DNAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY=16'
         self.assertIn(cap, command)
         self.assertEqual(full_prefix, [flag for flag in command if flag != cap])
-        self.assertNotIn('-DNAS_LATENCY_PROBE=1', command)
+        self.assertNotIn('-DNAS_LATENCY_PROBE_DIAGNOSTIC_ONLY=1', command)
 
 
 if __name__=='__main__': unittest.main()

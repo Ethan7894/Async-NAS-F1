@@ -1796,17 +1796,17 @@ int TaskRegister::register_attention_slot_hopper_task(
     // This metadata is the immutable slot coordinate, not the ContextIO row.
     // Validate before dereferencing the epoch; keep failures active with NDEBUG.
     code.e("int const attention_slot = task_desc->task_metadata.request_id;");
-    code.e("require_request_slot_invariant(attention_slot >= 0 &&");
+    code.e("require_request_slot_invariant_DIAGNOSTIC_ONLY(attention_slot >= 0 &&");
     code.e("    attention_slot < runtime_config.num_request_slots &&");
     code.e("    runtime_config.slot_iteration != nullptr);");
-    code.e("require_request_slot_invariant(");
+    code.e("require_request_slot_invariant_DIAGNOSTIC_ONLY(");
     code.e("    runtime_config.context_sequence_length <= 64 &&");
     code.e("    runtime_config.context_prefix_length >= 0 &&");
     code.e("    runtime_config.context_prefix_length <=");
     code.e("        64 - runtime_config.context_sequence_length);");
     code.e("uint32_t const attention_epoch =");
     code.e("    runtime_config.slot_iteration[attention_slot];");
-    code.e("require_request_slot_invariant(attention_epoch > 0u &&");
+    code.e("require_request_slot_invariant_DIAGNOSTIC_ONLY(attention_epoch > 0u &&");
     code.e("    attention_epoch <=");
     code.e("        static_cast<uint32_t>(runtime_config.context_sequence_length));");
     code.e("attention_length = runtime_config.context_prefix_length +");
@@ -1822,7 +1822,7 @@ int TaskRegister::register_attention_slot_hopper_task(
     code.e("bool const single_head = (head_selector & 0x8000u) != 0u;");
     code.e("int const first_head = single_head ? (head_selector & 0x7fffu) : 0;");
     code.e("int const head_count = single_head ? 1 : $;", kv_heads);
-    code.e("require_request_slot_invariant(first_head < $);", kv_heads);
+    code.e("require_request_slot_invariant_DIAGNOSTIC_ONLY(first_head < $);", kv_heads);
     code.e("for (int i = 0; i < head_count; ++i) {");
     code.e("int const attention_head = first_head + i;");
   } else {

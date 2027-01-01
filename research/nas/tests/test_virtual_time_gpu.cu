@@ -54,6 +54,7 @@ struct Batch {
   FinishStamp finish;
   unsigned output[lanes];
   bool received, retired;
+  unsigned registered_TEST_ONLY; // One scripted worker signals the clock driver.
 };
 __device__ Time item(unsigned id) {
   return (Time(id) << 32) | (EXPERIMENTAL_MOE_ITEM_TAG | id);
@@ -161,10 +162,14 @@ __device__ void decide(Script &s, Time cutoff, Time cost) {
   delay_wall(cost);
   for (unsigned id = first; id < s.batch_count; ++id)
     s.queue[s.batches[id].worker].push(item(id));
-  // A scripted worker samples its start at this instant, before the test
-  // driver advances time. The live clock test needs no such barrier.
-  for (unsigned id = first; id < s.batch_count; ++id)
-    while (s.batches[id].finish.read() == unknown) __nanosleep(64);
+  // Hold scripted time still until each worker has sampled its start and
+  // registered a finish. Poll the test signal without taking the writer's
+  // lock repeatedly. Still check the real stamp before advancing time.
+  for (unsigned id = first; id < s.batch_count; ++id) {
+    auto &batch = s.batches[id];
+    wait_for(batch.registered_TEST_ONLY);
+    assert(batch.finish.read() != unknown);
+  }
 }
 
 __device__ void run_controller(Script &s, Window window, Time cost) {
@@ -207,6 +212,7 @@ __device__ void scripted_worker(Script &s, unsigned worker, Window window) {
       b.finish.lock.take();
       Time target = b.finish.target = b.start + service;
       b.finish.lock.release();
+      signal(b.registered_TEST_ONLY);
       if (b.op == Upstream && window == Future) signal(s.hook_reached);
       while (acquire(s.now) < target) __nanosleep(64);
       auto writer = s.ring.writer();

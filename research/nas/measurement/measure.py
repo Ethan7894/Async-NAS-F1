@@ -45,8 +45,8 @@ def graph_geometry(pk, graph, mapping, dense_markers):
 
 
 @contextmanager
-def compile_options(args, out, pointers, variant):
-    """Select the policy and probes; both policies use the same completion budget."""
+def compile_options(args, out, pointers_DIAGNOSTIC_ONLY, variant):
+    """Select the policy and diagnostic buffers; both policies use the same completion budget."""
     module = importlib.import_module('mirage.mpk.persistent_kernel')
     original = module.get_compile_command
     def command(*positional, **keywords):
@@ -64,13 +64,17 @@ def compile_options(args, out, pointers, variant):
             f'-DNAS_MOE_COMPLETION_QUEUE_LEN={args.work_queue_capacity}',
             f'-DNAS_MOE_SCHED_QUEUE_LEN={args.control_queue_capacity}']
         if args.completion_budget is not None:
-            flags.append(f'-DNAS_INVESTIGATE_COMPLETION_BUDGET={args.completion_budget}')
+            flags.append(f'-DNAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY={args.completion_budget}')
         if variant.startswith('diagnostic'):
-            flags += ['-DNAS_LATENCY_PROBE=1', '-DNAS_LATENCY_CHUNK_ROWS=4',
-                      f'-DNAS_LATENCY_ADDRESS={pointers.data_ptr()}ULL']
-        if variant.startswith('diagnostic'):
-            flags += ['-DNAS_LATENCY_DIAGNOSTIC=1', '-DNAS_DISPATCH_BREAKDOWN=1', '-DNAS_SELECTOR_BREAKDOWN=1',
-                      f'-DNAS_LATENCY_TASK_CAPACITY={args.task_capacity}ULL']
+            flags += [
+                '-DNAS_LATENCY_PROBE_DIAGNOSTIC_ONLY=1',
+                '-DNAS_LATENCY_CHUNK_ROWS_DIAGNOSTIC_ONLY=4',
+                f'-DNAS_LATENCY_ADDRESS_DIAGNOSTIC_ONLY={pointers_DIAGNOSTIC_ONLY.data_ptr()}ULL',
+                '-DNAS_LATENCY_DIAGNOSTIC_ONLY=1',
+                '-DNAS_DISPATCH_BREAKDOWN_DIAGNOSTIC_ONLY=1',
+                '-DNAS_SELECTOR_BREAKDOWN_DIAGNOSTIC_ONLY=1',
+                f'-DNAS_LATENCY_TASK_CAPACITY_DIAGNOSTIC_ONLY={args.task_capacity}ULL',
+            ]
         cmd[1:1] = flags
         save(out / 'compile_command.json', cmd)
         return cmd
@@ -81,7 +85,7 @@ def compile_options(args, out, pointers, variant):
         module.get_compile_command = original
 
 
-def allocate_probe(torch, count, num_data, capacity, diagnostic):
+def allocate_probe_DIAGNOSTIC_ONLY(torch, count, num_data, capacity, diagnostic):
     """Buffer order is shared with nas_latency_probe.cuh; no runtime ABI changes."""
     shapes = [(8,), (count, 4), (count*64, 16), (count*64, 4)]
     shapes += ([(16, 2), (16, capacity, 16), (num_data,), (num_data,),
@@ -94,7 +98,7 @@ def allocate_probe(torch, count, num_data, capacity, diagnostic):
     return buffers, addresses
 
 
-def reset(torch, buffers, history, lengths, saved, probes):
+def reset(torch, buffers, history, lengths, saved, probes_DIAGNOSTIC_ONLY):
     for value in buffers.values():
         value.fill_(float('nan') if value.is_floating_point() else -1)
     for name, value in buffers.items():
@@ -102,7 +106,7 @@ def reset(torch, buffers, history, lengths, saved, probes):
     history.fill_(-1)
     lengths.fill_(-99)
     saved.fill_(float('nan'))
-    for value in probes: value.zero_()
+    for value in probes_DIAGNOSTIC_ONLY: value.zero_()
     torch.cuda.synchronize()
 
 
@@ -134,8 +138,7 @@ def run(args):
             MIRAGE_DENSE_BATCHING='none', MIRAGE_MOE_BATCH_ROWS='8', MIRAGE_MOE_TIMEOUT_US='100',
             MIRAGE_DENSE_BATCH_ROWS=str(args.dense_batch_rows),
             MIRAGE_DENSE_TIMEOUT_US=str(args.dense_timeout_us),
-            MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0',
-            MIRAGE_COMPARE_SEQUENCE_REPEATS='1', MPK_MAX_TOKENS_PER_REQUEST='64')
+            MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY='1', MPK_MAX_TOKENS_PER_REQUEST='64')
         sys.path[:0] = [str(ROOT / 'python'), str(ROOT / 'demo/context_io')]
         import mirage as mi
         import mirage.core
@@ -226,11 +229,12 @@ def run(args):
             save(directory / 'queue_capacity_proof.json', dict(consumed_row_bound=contexts,
                 compute_bound=bound, worker=args.work_queue_capacity,
                 completion=args.work_queue_capacity, scheduler=args.control_queue_capacity))
-            probes, pointers = allocate_probe(torch, count, len(mapping), args.task_capacity, variant.startswith('diagnostic'))
+            probes_DIAGNOSTIC_ONLY, pointers_DIAGNOSTIC_ONLY = allocate_probe_DIAGNOSTIC_ONLY(
+                torch, count, len(mapping), args.task_capacity, variant.startswith('diagnostic'))
             progress('compile', variant=name)
             # The selector argument stays unchanged; a dense suffix is only an
             # output label and must never be parsed as part of the policy.
-            with compile_options(args, directory, pointers, variant):
+            with compile_options(args, directory, pointers_DIAGNOSTIC_ONLY, variant):
                 pk.compile(context_io=(inputs,saved,buffers['slot_ids'],final_hidden),
                     context_chunk_size=p, context_prefill=(prompt_lengths,lengths),
                     context_autoregressive=(buffers['predicted_tokens'],history), output_dir=str(directory))
@@ -240,7 +244,7 @@ def run(args):
             if first_geometry is None:
                 first_geometry = geometry
             assert geometry == first_geometry, 'Comparison graph or compile geometry changed'
-            reset(torch, buffers, history, lengths, saved, probes)
+            reset(torch, buffers, history, lengths, saved, probes_DIAGNOSTIC_ONLY)
             # CUDA events bracket the complete invocation. In the instrumented
             # variants the device-global timer separately brackets preparation
             # through scheduler shutdown; host delivery/network is not included.
@@ -258,17 +262,17 @@ def run(args):
             lens = lengths.cpu()
             saved_cpu = saved.reshape(count,64,demo.H).cpu()
             torch.save(dict(tokens=tokens, lengths=lens, saved_hidden=saved_cpu), directory/'outputs.pt')
-            raw = {name:probes[i].cpu().numpy() for i,name in enumerate(
+            raw = {name:probes_DIAGNOSTIC_ONLY[i].cpu().numpy() for i,name in enumerate(
                 ('header','admissions','passes','tokens','worker_counts'))}
             if variant.startswith('diagnostic'):
-                raw['scheduler'] = probes[10].cpu().numpy()
-                raw['dispatch'] = probes[11].cpu().numpy()
-                raw['selector_phases'] = probes[12].cpu().numpy()
-                raw['selector_stats'] = probes[13].cpu().numpy()
-                raw['membership'] = probes[14].cpu().numpy()
+                raw['scheduler'] = probes_DIAGNOSTIC_ONLY[10].cpu().numpy()
+                raw['dispatch'] = probes_DIAGNOSTIC_ONLY[11].cpu().numpy()
+                raw['selector_phases'] = probes_DIAGNOSTIC_ONLY[12].cpu().numpy()
+                raw['selector_stats'] = probes_DIAGNOSTIC_ONLY[13].cpu().numpy()
+                raw['membership'] = probes_DIAGNOSTIC_ONLY[14].cpu().numpy()
                 for worker in range(16):
                     n = min(int(raw['worker_counts'][worker,0]), args.task_capacity)
-                    raw[f'worker_{worker}'] = probes[5][worker,:n].cpu().numpy()
+                    raw[f'worker_{worker}'] = probes_DIAGNOSTIC_ONLY[5][worker,:n].cpu().numpy()
             np.savez_compressed(directory/'measurements.npz', **raw)
             del raw
             from analyze import analyze_lifecycle, analyze_diagnostic
@@ -331,7 +335,7 @@ def run(args):
             previous = (tokens.clone(), lens.clone())
             pk.finalize()
             pk = None
-            del buffers, probes, pointers, inputs, prompt_lengths, history, saved, lengths, final_hidden
+            del buffers, probes_DIAGNOSTIC_ONLY, pointers_DIAGNOSTIC_ONLY, inputs, prompt_lengths, history, saved, lengths, final_hidden
             torch.cuda.empty_cache()
         progress('complete', completed_variants=[row['variant'] for row in summary])
     except BaseException:

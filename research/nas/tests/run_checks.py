@@ -28,7 +28,7 @@ def main():
     group.add_argument('--build-wall-time-gpu', action='store_true',
                        help='build the real scheduler wall-time boundary test for Hopper')
     group.add_argument('--build-wall-time-gpu-capped', action='store_true',
-                       help='build the same Hopper test with a two-completion diagnostic drain limit')
+                       help='build the same Hopper test with a two-completion test limit')
     group.add_argument('--build-virtual-time-scheduler-gpu', action='store_true',
                        help='build the integrated offline GPU scheduler replay and CPU oracle')
     args = parser.parse_args()
@@ -38,7 +38,7 @@ def main():
         includes = [ROOT / 'include', ROOT / 'include/mirage/persistent_kernel',
                     ROOT / 'deps/cutlass/include', ROOT / 'deps/cutlass/tools/util/include',
                     ROOT / 'deps/json/include', ROOT / 'demo/context_io']
-        limit = ['-DNAS_INVESTIGATE_COMPLETION_BUDGET=2'] if args.build_wall_time_gpu_capped else []
+        limit = ['-DNAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY=2'] if args.build_wall_time_gpu_capped else []
         binary = 'wall_time_gpu_capped' if args.build_wall_time_gpu_capped else 'wall_time_gpu'
         source = 'test_wall_time_gpu.cu'
         if args.build_virtual_time_scheduler_gpu:
@@ -75,9 +75,14 @@ def main():
             return
     source = str(SESSION / 'tests/test_fifo.cc')
     for p, r in ((1, 1), (4, 8)):
+        shape = [f'-DNAS_PREFILL_CHUNK_ROWS={p}', f'-DNAS_MOE_TOP_K={r}']
+        selector = output / f'selector_p{p}_r{r}'
+        subprocess.run([*compiler, *shape, str(SESSION / 'tests/test_selector.cc'),
+                        '-o', str(selector)], check=True)
+        subprocess.run([str(selector)], check=True)
         expected_digest = None
         for name, (cache, skip) in OPTIONS.items():
-            flags = [f'-DNAS_PREFILL_CHUNK_ROWS={p}', f'-DNAS_MOE_TOP_K={r}',
+            flags = [*shape,
                      f'-DNAS_FIFO_CACHE_OLDEST={cache}',
                      f'-DNAS_FIFO_SKIP_STATIC_CHECKS={skip}',
                      f'-DNAS_FIFO_HOT_RECORDS={int(name == "hot")}']
@@ -98,7 +103,8 @@ def main():
     subprocess.run([sys.executable, '-B', '-m', 'unittest', 'test_analysis',
                     'test_dispatch_analysis', 'test_selector_analysis'],
                    cwd=SESSION / 'measurement', check=True)
-    subprocess.run([sys.executable, '-B', '-m', 'unittest', 'test_packed_loading'],
+    subprocess.run([sys.executable, '-B', '-m', 'unittest', 'test_packed_loading',
+                    'test_all_ops_trace'],
                    cwd=SESSION / 'tests', check=True)
 
 

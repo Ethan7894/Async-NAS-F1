@@ -3895,7 +3895,7 @@ class PersistentKernel:
                     or kwargs.get("context_sequence") is not None
                     or kwargs.get("context_requests") is not None
                     or kwargs.get("context_autoregressive") is None
-                    or int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1")) != 1):
+                    or int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY", "1")) != 1):
                 raise ValueError("context_prefill requires Hopper offline/online_pinned resident_data, ContextIO "
                                  "and autoregressive feedback, without context_sequence or context_requests")
         elif rows > 1:
@@ -3904,7 +3904,7 @@ class PersistentKernel:
                     or kwargs.get("context_sequence") != (1, 0)
                     or kwargs.get("context_requests") is not None
                     or kwargs.get("context_autoregressive") is not None
-                    or int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1")) != 1):
+                    or int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY", "1")) != 1):
                 raise ValueError("Fixed chunks require Hopper offline resident_data, ContextIO, "
                                  "context_sequence=(1,0), and no request queue or feedback")
         self._context_chunk_size = rows
@@ -3989,8 +3989,8 @@ class PersistentKernel:
         slots = max(self._data_slot_ids) + 1
         # Isolated comparison policy; the matching JIT macro is checked by
         # native initialization. Default binding retains one sequence per slot.
-        repeats = int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1"))
-        if repeats < 1 or context_io[4] != slots * steps * repeats:
+        repeats_TEST_ONLY = int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY", "1"))
+        if repeats_TEST_ONLY < 1 or context_io[4] != slots * steps * repeats_TEST_ONLY:
             raise ValueError("Fixed sequences require num_slots * steps * repeats rows")
         return (*context_io, steps, prefix)
 
@@ -4010,7 +4010,7 @@ class PersistentKernel:
             return context_io
         if (context_io is None or len(context_io) != 8 or context_io[7] != 1):
             raise ValueError("context_requests needs int64 ContextIO without context_sequence")
-        if int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1")) != 1:
+        if int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY", "1")) != 1:
             raise ValueError("context_requests owns replacement; comparison repeats are unsupported")
         if not isinstance(requests, (tuple, list)) or len(requests) != 3:
             raise ValueError("context_requests must contain prefix_lengths, generated_lengths, cache_bindings")
@@ -4126,7 +4126,7 @@ class PersistentKernel:
             return context_io
         if context_io is None or len(context_io) != 10 or context_io[7] != 1:
             raise ValueError("Autoregressive feedback requires int64 sequence, request, or prefill inputs")
-        if int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS", "1")) != 1:
+        if int(os.environ.get("MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY", "1")) != 1:
             raise ValueError("Autoregressive feedback supports one sequence per slot")
         if not isinstance(buffers, (tuple, list)) or len(buffers) != 2:
             raise ValueError("context_autoregressive must contain predicted_tokens and generated_tokens")

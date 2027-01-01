@@ -81,7 +81,7 @@ def main():
     if not (1 <= args.steps <= 64 and 1 <= args.trials <= 3 and
             1 <= args.batch_rows <= 16 and 0 <= args.timeout_us <= 1000000):
         parser.error('Use 1..64 steps, 1..3 trials, B=1..16, T=0..1000000 us')
-    if os.environ.get('MIRAGE_COMPARE_SEQUENCE_REPEATS', '1') != '1':
+    if os.environ.get('MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY', '1') != '1':
         parser.error('This demo keeps one sequence in each slot; sequence replacement is disabled')
     out = args.output.resolve()
     if SESSION not in out.parents:
@@ -101,7 +101,7 @@ def main():
     os.environ.update(MIRAGE_HOME=str(ROOT), MIRAGE_ROOT=str(ROOT),
         MIRAGE_TASK_GRAPH_MODE='resident_data', MIRAGE_RESIDENT_EXECUTION_MODE='scheduler_dispatch',
         MIRAGE_MOE_BATCH_ROWS=str(args.batch_rows), MIRAGE_MOE_TIMEOUT_US=str(args.timeout_us),
-        MIRAGE_MOE_EARLY_COALESCE='0', MIRAGE_MOE_DEADLINE_COALESCE='0', MIRAGE_DENSE_BATCHING='none')
+        MIRAGE_DENSE_BATCHING='none')
     if 'MIRAGE_RESIDENT_SLOT_ITERATIONS' in os.environ:
         parser.error('Unset MIRAGE_RESIDENT_SLOT_ITERATIONS; fixed sequences bound this run')
     pk = None
@@ -195,7 +195,7 @@ def main():
             for name, target in captures.items()], device='cuda', dtype=torch.int64)
         visits = torch.zeros(contexts, device='cuda', dtype=torch.int32)
         slot_owners = torch.empty_like(visits)
-        capture_io = torch.tensor([descriptors.data_ptr(), len(captures), visits.data_ptr(), slot_owners.data_ptr()],
+        capture_io_DIAGNOSTIC_ONLY = torch.tensor([descriptors.data_ptr(), len(captures), visits.data_ptr(), slot_owners.data_ptr()],
                                  device='cuda', dtype=torch.int64)
         args.slots, args.layers = slots, layers
         args.work_queue_capacity = demo.next_power_of_two(contexts * (1 + layers * (14 + 2 * demo.TOP_K) + 3) + 2)
@@ -210,7 +210,7 @@ def main():
         before = {name: digest(value) for name, value in readonly.items()}
         demo.save_json(out / 'readonly_before.json', before)
         progress('compile_native_graph')
-        with demo.compile_options(args, out, capture_io, trace):
+        with demo.compile_options(args, out, capture_io_DIAGNOSTIC_ONLY, trace):
             pk.compile(context_io=(inputs, saved_hidden, buffers['slot_ids'], buffers['layer47_final']),
                 context_sequence=(args.steps, prefix),
                 context_autoregressive=(buffers['predicted_tokens'], generated), output_dir=str(out))

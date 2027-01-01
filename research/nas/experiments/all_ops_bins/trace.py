@@ -33,7 +33,9 @@ def validate_descriptor(decision, events, group, kind):
     assert len(group) == decision['count'] > 0, ('Descriptor membership mismatch', sequence)
     assert events.keys() == set(DESCRIPTOR_EVENTS), ('Incomplete descriptor lifecycle', sequence)
     assert all(events[k][1] == decision['op_id'] for k in DESCRIPTOR_EVENTS)
-    worker = events[76][2]
+    assert decision['reason'] in (1, 2), ('Expected a threshold or deadline', sequence)
+    worker, expert = events[76][2:]
+    assert all(m['expert'] == expert for m in group), ('Descriptor expert mismatch', sequence)
     assert all(events[k][2] == worker for k in (73, 74, 92)), ('Worker changed', sequence)
     enqueue, start, finish, publication, retire = (events[k][0] for k in DESCRIPTOR_EVENTS)
     assert decision['selected_ns'] <= enqueue <= start <= finish <= publication <= retire

@@ -135,7 +135,8 @@ int main() {
       auto const &queue = oracle.at(best_key);
       assert(uint32_t(selected.op_id) * E + selected.expert == best_key);
       assert(selected.group_count == queue.size());
-      assert(selected.reason == (queue.size() >= f.operators[best_key / E].threshold ? 1u : 2u));
+      assert(selected.reason_DIAGNOSTIC_ONLY ==
+             (queue.size() >= f.operators[best_key / E].threshold ? 1u : 2u));
       std::vector<uint32_t> expected(queue.begin(), queue.begin() + std::min<size_t>(16, queue.size()));
       assert(members(selected) == expected);
     }
@@ -190,7 +191,7 @@ int main() {
   assert(f.pending[last_slot].pending_mask == pending_heads);
   assert(select(1099 + last_slot).op_id == -1);
   auto tail = select(1100 + last_slot);
-  assert(tail.op_id == 301 && tail.count == heads - heads_in_first && tail.reason == 2);
+  assert(tail.op_id == 301 && tail.count == heads - heads_in_first && tail.reason_DIAGNOSTIC_ONLY == 2);
   for (uint32_t i = 0; i < tail.count; ++i) {
     assert(tail.slots[i] == last_slot && tail.tokens[i] == 0);
     assert(tail.branches[i] == heads_in_first + i);

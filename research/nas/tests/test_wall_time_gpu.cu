@@ -22,7 +22,7 @@
 #define NAS_BATCH_ALL_OPS 1
 #define NAS_BATCH_OPERATOR_CAPACITY 8
 #define NAS_MOE_POOL 3
-#define NAS_MOE_BRANCH_TRACE 1
+#define NAS_MOE_BRANCH_TRACE_DIAGNOSTIC_ONLY 1
 #define MIRAGE_END_TRACE
 #define END_TRACE_CAPACITY 256
 #define END_TRACE_DELAY_NS 0
@@ -44,7 +44,7 @@ enum Scenario { Pool, Boundary, EmptyControl, LoneDeadline, CompletionBurst };
 constexpr Word timeout_ns = 5'000'000;
 constexpr Word pool_timeout_ns = 100'000;
 constexpr unsigned queue_size = 16;
-constexpr unsigned held_probes = 32;
+constexpr unsigned held_probes_TEST_ONLY = 32;
 
 struct Hooks {
   Scenario scenario;
@@ -55,8 +55,8 @@ struct Hooks {
   unsigned staged, release_writer, writer_published, idle_while_pending, ordinary_retired,
       release_first, release_rest, stopped, ordinary;
 };
-__device__ Hooks *hooks;
-#define END_TRACE_BUFFER_ADDRESS (hooks->trace)
+__device__ Hooks *hooks_TEST_ONLY;
+#define END_TRACE_BUFFER_ADDRESS (hooks_TEST_ONLY->trace)
 #include "end_trace.cuh"
 
 __device__ void ensure(bool ok) {
@@ -73,75 +73,76 @@ __device__ void wait_for(unsigned &flag) {
   }
 }
 
-__device__ void record(Word ts, int kind, Word epoch, Word task, Word data,
+__device__ void record_TEST_ONLY(Word ts, int kind, Word epoch, Word task, Word data,
                        int worker, Word extra) {
   end_trace_record_at(ts, kind, epoch, task, data, worker, extra);
-  if (hooks->scenario == Boundary) {
+  if (hooks_TEST_ONLY->scenario == Boundary) {
     if (kind == 3 && data == 2) { // A is being handled, past the snapshot.
-      ensure(*hooks->reserved == 2 && *hooks->ready == 1);
-      signal(hooks->release_writer);
-      wait_for(hooks->writer_published); // B is now readable during phase 1.
+      ensure(*hooks_TEST_ONLY->reserved == 2 && *hooks_TEST_ONLY->ready == 1);
+      signal(hooks_TEST_ONLY->release_writer);
+      wait_for(hooks_TEST_ONLY->writer_published); // B is now readable during phase 1.
     }
-    if (kind == 70 && data == 3) hooks->deadline = ts + timeout_ns;
+    if (kind == 70 && data == 3) hooks_TEST_ONLY->deadline = ts + timeout_ns;
     if (kind == 71 && epoch == 1) {
-      hooks->wait_begin = end_trace_clock();
-      ensure(hooks->wait_begin < hooks->deadline);
-      while (end_trace_clock() < hooks->deadline) __nanosleep(64);
-      hooks->wait_end = end_trace_clock();
+      hooks_TEST_ONLY->wait_begin = end_trace_clock();
+      ensure(hooks_TEST_ONLY->wait_begin < hooks_TEST_ONLY->deadline);
+      while (end_trace_clock() < hooks_TEST_ONLY->deadline) __nanosleep(64);
+      hooks_TEST_ONLY->wait_end = end_trace_clock();
     }
-  } else if (hooks->scenario == Pool) {
-    if (kind == 70 && data == 6) hooks->deadline = ts + pool_timeout_ns;
-    if (kind == 8 && data == 1) hooks->ordinary_retired = 1;
+  } else if (hooks_TEST_ONLY->scenario == Pool) {
+    if (kind == 70 && data == 6) hooks_TEST_ONLY->deadline = ts + pool_timeout_ns;
+    if (kind == 8 && data == 1) hooks_TEST_ONLY->ordinary_retired = 1;
     if (kind == 71 && epoch <= 3) {
       // Read the actual ring words. No tagged store can precede any of
       // these three reservations, even if its ready release were deferred.
-      for (auto q : hooks->queues)
+      for (auto q : hooks_TEST_ONLY->queues)
         for (unsigned j = 0; j < 3; ++j)
           ensure(!(uint32_t(q[j]) & EXPERIMENTAL_MOE_ITEM_TAG));
     }
     if (kind == 76 && epoch == 1) {
-      ensure(hooks->state->in_flight == 3 && hooks->state->next_sequence == 3);
+      ensure(hooks_TEST_ONLY->state->in_flight == 3 && hooks_TEST_ONLY->state->next_sequence == 3);
       for (unsigned i = 0; i < 3; ++i) {
-        auto const &p = hooks->state->prepared_dispatches[i];
+        auto const &p = hooks_TEST_ONLY->state->prepared_dispatches[i];
         ensure(p.descriptor_index == i && p.worker == (i + 1) % 2);
       }
     }
     if (kind == 74 && epoch <= 3)
-      wait_for(epoch == 1 ? hooks->release_first : hooks->release_rest);
-    if (kind == 71 && epoch == 4) signal(hooks->release_rest);
+      wait_for(epoch == 1 ? hooks_TEST_ONLY->release_first : hooks_TEST_ONLY->release_rest);
+    if (kind == 71 && epoch == 4) signal(hooks_TEST_ONLY->release_rest);
   }
 }
 #undef ETRACE
 #undef ETRACE_AT
-#define ETRACE(...) record(end_trace_clock(), __VA_ARGS__)
-#define ETRACE_AT(...) record(__VA_ARGS__)
-#define NAS_MOE_WAKE_STATS_ADDRESS (hooks->wake_stats)
+#define ETRACE(...) record_TEST_ONLY(end_trace_clock(), __VA_ARGS__)
+#define ETRACE_AT(...) record_TEST_ONLY(__VA_ARGS__)
+#define NAS_MOE_WAKE_STATS_ADDRESS_DIAGNOSTIC_ONLY (hooks_TEST_ONLY->wake_stats)
 #include "experimental_moe_scheduler_trace.cuh"
-__device__ void missed_probe(NasSchedulerWakeStats const &stats) {
-  if (hooks->scenario == EmptyControl) {
+__device__ void missed_probe_TEST_ONLY(NasSchedulerWakeStats_DIAGNOSTIC_ONLY const &stats) {
+  if (hooks_TEST_ONLY->scenario == EmptyControl) {
     // The producer cannot post the control until we have seen empty polls.
-    ensure(!stats.decisions && !stats.fifo_scans);
-    if (stats.probes[0] == held_probes) signal(hooks->release_writer);
-  } else if (hooks->scenario == Pool && hooks->ordinary_retired &&
-             hooks->state->in_flight == 3 && hooks->state->next_sequence == 3 &&
-             end_trace_clock() >= hooks->deadline) {
+    ensure(!stats.decisions_DIAGNOSTIC_ONLY && !stats.fifo_scans_DIAGNOSTIC_ONLY);
+    if (stats.probes_DIAGNOSTIC_ONLY[0] == held_probes_TEST_ONLY) signal(hooks_TEST_ONLY->release_writer);
+  } else if (hooks_TEST_ONLY->scenario == Pool && hooks_TEST_ONLY->ordinary_retired &&
+             hooks_TEST_ONLY->state->in_flight == 3 && hooks_TEST_ONLY->state->next_sequence == 3 &&
+             end_trace_clock() >= hooks_TEST_ONLY->deadline) {
     // A and its ordinary successor have retired. Three descriptors remain
     // live on the two workers, and a below-threshold bin is past its deadline.
-    ensure(stats.decisions == 2 && stats.fifo_scans == 3);
-    if (++hooks->idle_while_pending == held_probes) signal(hooks->release_first);
-  } else if (hooks->scenario == LoneDeadline && hooks->state->fifo.active_count) {
-    ensure(stats.decisions == 1 && stats.fifo_scans == 1);
-    ++hooks->idle_while_pending;
+    ensure(stats.decisions_DIAGNOSTIC_ONLY == 2 && stats.fifo_scans_DIAGNOSTIC_ONLY == 3);
+    if (++hooks_TEST_ONLY->idle_while_pending == held_probes_TEST_ONLY)
+      signal(hooks_TEST_ONLY->release_first);
+  } else if (hooks_TEST_ONLY->scenario == LoneDeadline && hooks_TEST_ONLY->state->fifo.active_count) {
+    ensure(stats.decisions_DIAGNOSTIC_ONLY == 1 && stats.fifo_scans_DIAGNOSTIC_ONLY == 1);
+    ++hooks_TEST_ONLY->idle_while_pending;
   }
 }
-#define NAS_SCHED_IDLE_PROBE() missed_probe(wake_stats)
+#define NAS_SCHED_IDLE_PROBE_TEST_ONLY() missed_probe_TEST_ONLY(wake_stats_DIAGNOSTIC_ONLY)
 #include "resident_persistent_kernel.cuh"
 
 // The transpiler normally supplies these task bodies and the host graph.
 // Tagged rows run the native ADD adapter. Only the disabled ordinary family
 // runs this counter. The fixture binds its finite graph directly below.
 __device__ __forceinline__ void _execute_task(TaskDesc const *, ResidentRuntimeConfig const &) {
-  if (threadIdx.x == 0) atomicAdd(&hooks->ordinary, 1u);
+  if (threadIdx.x == 0) atomicAdd(&hooks_TEST_ONLY->ordinary, 1u);
 }
 __device__ __forceinline__ void _execute_task(ResidentTaskDesc const *, DataDesc const *,
                                               ResidentRuntimeConfig const &) { __trap(); }
@@ -270,30 +271,33 @@ void setup(Fixture &f, Scenario scenario) {
 __global__ __launch_bounds__(256, 1) void run(Fixture *f) {
   if (!blockIdx.y) {
     execute_worker_experimental_moe(f->cfg);
-    if (!threadIdx.x) atomicOr(&hooks->stopped, 1u << blockIdx.x);
+    if (!threadIdx.x) atomicOr(&hooks_TEST_ONLY->stopped, 1u << blockIdx.x);
   } else if (!blockIdx.x) {
     if (threadIdx.x) return;
-    wait_for(hooks->staged);
+    wait_for(hooks_TEST_ONLY->staged);
     execute_scheduler_experimental_moe(f->cfg);
   } else if (!threadIdx.x) {
-    if (hooks->scenario == EmptyControl) {
-      signal(hooks->staged);
-      wait_for(hooks->release_writer);
+    if (hooks_TEST_ONLY->scenario == EmptyControl) {
+      signal(hooks_TEST_ONLY->staged);
+      wait_for(hooks_TEST_ONLY->release_writer);
       publish_scheduler_event(f->cfg, 0, 0);
       return;
     }
     ResidentCompletionRing ring{f->completion, &f->completion_free, &f->completion_ready, queue_size};
     ring.push(make_completion_item(1, 0));
-    if (hooks->scenario == CompletionBurst) {
+    if (hooks_TEST_ONLY->scenario == CompletionBurst) {
       ring.push(make_completion_item(1, 1));
       ring.push(make_completion_item(1, 2));
     }
-    if (hooks->scenario != Boundary) { signal(hooks->staged); return; }
+    if (hooks_TEST_ONLY->scenario != Boundary) {
+      signal(hooks_TEST_ONLY->staged);
+      return;
+    }
     Word ticket = ring.reserve_and_write(make_completion_item(1, 1));
-    signal(hooks->staged);
-    wait_for(hooks->release_writer);
+    signal(hooks_TEST_ONLY->staged);
+    wait_for(hooks_TEST_ONLY->release_writer);
     ring.publish_reserved(ticket);
-    signal(hooks->writer_published);
+    signal(hooks_TEST_ONLY->writer_published);
   }
 }
 
@@ -350,7 +354,7 @@ void verify(Fixture const &f) {
     check(workers == std::vector<unsigned>{1,0,1,0}, "worker rotation through a busy worker");
     check(policy[1] == policy[2] && policy[2] == policy[3] && policy[4] > policy[3],
           "pool-bound turn cutoff");
-    check(f.h.idle_while_pending >= held_probes && !stats[Deadline] && reasons[4] == 2 &&
+    check(f.h.idle_while_pending >= held_probes_TEST_ONLY && !stats[Deadline] && reasons[4] == 2 &&
           policy[4] >= f.h.deadline && pool_indices == std::vector<unsigned>{UINT32_MAX,0,1,2,0} &&
           members[4] == std::vector<unsigned>{6,5}, "expired full pool, generation reuse and FIFO carryover");
     std::printf("POOL workers 1,0,1; %u expired full-pool misses at 2 decisions/3 scans; "
@@ -370,8 +374,9 @@ void verify(Fixture const &f) {
                 "first=%llu deadline=%llu prepare_hold=[%llu,%llu] next=%llu; stopped=%u\n",
                 policy[1], f.h.deadline, f.h.wait_begin, f.h.wait_end, policy[2], f.h.stopped);
   } else if (f.h.scenario == EmptyControl) {
-    check(stats[Miss] >= held_probes && stats[Decisions] == 1 && stats[Control] == 1 && stats[Scans] == 0,
-          "empty queues and bins wake only for delayed control");
+    check(stats[Miss] >= held_probes_TEST_ONLY && stats[Decisions] == 1 && stats[Control] == 1 &&
+              stats[Scans] == 0,
+        "empty queues and bins wake only for delayed control");
     std::printf("EMPTY misses=%llu full_decisions=%llu control=%llu fifo_scans=%llu stopped=%u\n",
                 stats[Miss], stats[Decisions], stats[Control], stats[Scans], f.h.stopped);
   } else if (f.h.scenario == LoneDeadline) {
@@ -383,8 +388,8 @@ void verify(Fixture const &f) {
                 "full_decisions=%llu deadline_wakes=%llu fifo_scans=%llu\n", f.h.idle_while_pending,
                 ready[1], due, policy[1], policy[1] - due, stats[Decisions], stats[Deadline], stats[Scans]);
   } else {
-#ifdef NAS_INVESTIGATE_COMPLETION_BUDGET
-    constexpr unsigned limit = NAS_INVESTIGATE_COMPLETION_BUDGET;
+#ifdef NAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY
+    constexpr unsigned limit = NAS_INVESTIGATE_COMPLETION_BUDGET_TEST_ONLY;
 #else
     constexpr unsigned limit = 3; // All three staged completions fit in one snapshot.
 #endif
@@ -411,7 +416,7 @@ int main() {
     new (f) Fixture{};
     setup(*f, scenario);
     Hooks *h = &f->h;
-    CUDA_CHECK(cudaMemcpyToSymbol(hooks, &h, sizeof(h)));
+    CUDA_CHECK(cudaMemcpyToSymbol(hooks_TEST_ONLY, &h, sizeof(h)));
     void *args[] = {&f};
     CUDA_CHECK(cudaLaunchCooperativeKernel((void *)run, dim3(2,2), 256, args));
     CUDA_CHECK(cudaDeviceSynchronize());

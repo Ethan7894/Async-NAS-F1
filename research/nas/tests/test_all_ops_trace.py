@@ -65,6 +65,13 @@ def fixture():
 
 
 class TraceTests(unittest.TestCase):
+    def test_descriptor_expert_matches_every_member(self):
+        records, graph, mapping, manifest = fixture()
+        enqueue = next(row for row in records if row[1] == 76)
+        enqueue[6] = 7  # All members of this attention bin belong to expert zero.
+        with self.assertRaisesRegex(AssertionError, 'Descriptor expert mismatch'):
+            trace.validate_records(records, graph, mapping, manifest)
+
     def test_virtual_export_keeps_exact_cutoffs_and_member_order(self):
         # Wall time advances 105 ns during pauses and 20 ns between them.
         rows = [(1000, 94, 1, 0, -1, 2, 0),

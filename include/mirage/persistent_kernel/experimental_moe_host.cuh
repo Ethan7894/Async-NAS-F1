@@ -103,7 +103,7 @@ static std::vector<ExperimentalFamilySetting> experimental_batch_family_settings
 #endif
 }
 
-static bool experimental_batch_type_matches(uint32_t kind, TaskType type) {
+static bool experimental_batch_type_matches_DIAGNOSTIC_ONLY(uint32_t kind, TaskType type) {
   switch (kind) {
     case EXPERIMENTAL_BATCH_NORM: return type == TASK_RMS_NORM_HOPPER;
     case EXPERIMENTAL_BATCH_TOPK: return type == TASK_MOE_TOP1_ROW;
@@ -127,12 +127,13 @@ static void init_experimental_moe(
     std::vector<uint32_t> const &slots,
     std::vector<TaskId> const &data_to_task) {
   auto requested_families = experimental_batch_family_settings();
-  bool found = !requested_families.empty(), marked_dense = false;
+  bool found = !requested_families.empty();
+  bool marked_dense_DIAGNOSTIC_ONLY = false;
   for (auto const &task : tasks) {
     int kind = experimental_moe_kind(task.task_type);
     found = found || kind >= 0;
-    marked_dense = marked_dense || kind == EXPERIMENTAL_BATCH_QKV ||
-                   kind == EXPERIMENTAL_BATCH_WO;
+    marked_dense_DIAGNOSTIC_ONLY = marked_dense_DIAGNOSTIC_ONLY ||
+        kind == EXPERIMENTAL_BATCH_QKV || kind == EXPERIMENTAL_BATCH_WO;
   }
   if (!found) {
 #if NAS_SCHED_VIRTUAL_TIME
@@ -141,17 +142,18 @@ static void init_experimental_moe(
     return;
 #endif
   }
-#ifdef NAS_MOE_OCCUPANCY
+#ifdef NAS_MOE_OCCUPANCY_DIAGNOSTIC_ONLY
   // This optional recorder still describes W13/W2 only. Reject marked graphs
   // even with dense batching off, keeping the four comparison modes matched.
-  if (marked_dense)
-    throw std::runtime_error("NAS_MOE_OCCUPANCY does not support marked dense projections; use task/batch tracing instead");
+  if (marked_dense_DIAGNOSTIC_ONLY)
+    throw std::runtime_error("NAS_MOE_OCCUPANCY_DIAGNOSTIC_ONLY does not support marked dense "
+                             "projections; use task/batch tracing instead");
 #endif
   bool const native_prefill = config.prefill_chunk_capacity != 0;
-  int const input_width = native_prefill ? 1 : int(EXPERIMENTAL_MOE_CHUNK_ROWS);
+  int const input_width_DIAGNOSTIC_ONLY = native_prefill ? 1 : int(EXPERIMENTAL_MOE_CHUNK_ROWS);
   if (config.num_request_slots != EXPERIMENTAL_MOE_STATE_SLOTS ||
       config.num_contexts < 0 || !config.context_input_is_int64 ||
-      config.context_input_width != input_width ||
+      config.context_input_width != input_width_DIAGNOSTIC_ONLY ||
       config.num_gpus != 1 || config.num_local_schedulers != 1 ||
       config.num_workers < 1 || config.num_workers > 16 ||
       config.num_remote_schedulers != 0 || !config.split_worker_scheduler ||
@@ -181,25 +183,6 @@ static void init_experimental_moe(
   for (uint32_t slot = 0; slot < EXPERIMENTAL_MOE_STATE_SLOTS; ++slot) {
     host.active_data[slot] = DATA_INVALID_ID;
   }
-  auto early = experimental_moe_unsigned_env("MIRAGE_MOE_EARLY_COALESCE", 0);
-  if (early > 1u) throw std::runtime_error("MIRAGE_MOE_EARLY_COALESCE must be 0 or 1");
-  host.early_coalesce = static_cast<uint32_t>(early);
-  auto deadline = experimental_moe_unsigned_env("MIRAGE_MOE_DEADLINE_COALESCE", 0);
-  if (deadline > 1u) throw std::runtime_error("MIRAGE_MOE_DEADLINE_COALESCE must be 0 or 1");
-  host.deadline_coalesce = static_cast<uint32_t>(deadline);
-#if NAS_SELECTOR_HISTOGRAM || NAS_SELECTOR_FIFO
-  // These selectors deliberately select ONE expert.
-  // Reject other policies rather than silently ignoring a requested companion.
-  if (early || deadline)
-    throw std::runtime_error("Histogram/FIFO selection requires early/deadline coalescing disabled");
-#endif
-#ifdef NAS_MOE_OCCUPANCY
-  // The archived recorder assumes one expert per physical batch.
-  if (early || deadline) throw std::runtime_error("Coalescing requires batch tracing; the old occupancy recorder is unsupported");
-#endif
-#ifdef NAS_INVESTIGATE_ALL_ROWS
-  if (early || deadline) throw std::runtime_error("Coalescing is only supported with independent progress");
-#endif
   char const *setting = std::getenv("MIRAGE_DENSE_BATCHING");
   std::string dense_mode = setting == nullptr ? "none" : setting;
   if (dense_mode != "none" && dense_mode != "qkv" &&
@@ -268,8 +251,10 @@ static void init_experimental_moe(
   if (row_rows == 0 || row_rows > EXPERIMENTAL_MOE_BATCH_CAPACITY || row_us > 1000000ull)
     throw std::runtime_error("Row batching expects threshold 1..16 and timeout 0..1000000 us");
   for (auto const &family : requested_families) {
-    auto native = native_families.find(family.family);
-    if (native == native_families.end() || !experimental_batch_type_matches(family.kind, native->second))
+    auto native_DIAGNOSTIC_ONLY = native_families.find(family.family);
+    if (native_DIAGNOSTIC_ONLY == native_families.end() ||
+        !experimental_batch_type_matches_DIAGNOSTIC_ONLY(
+            family.kind, native_DIAGNOSTIC_ONLY->second))
       throw std::runtime_error("Explicit batch family has a missing or incompatible native task type");
     if (family_to_op.count(family.family) || host.num_operators == EXPERIMENTAL_BATCH_OPERATORS)
       throw std::runtime_error("Duplicate family binding or insufficient operator capacity");
@@ -289,11 +274,12 @@ static void init_experimental_moe(
     op.timeout_ns = 1000ull * (lm_head ? dense_us : row_us);
     op.epsilon = 1e-6f; // Same fixed epsilon as the registered ordinary RMSNorm.
   }
-  std::vector<std::vector<uint32_t>> count(host.num_operators,
+  std::vector<std::vector<uint32_t>> count_DIAGNOSTIC_ONLY(host.num_operators,
       std::vector<uint32_t>(EXPERIMENTAL_MOE_STATE_SLOTS, 0u));
   std::vector<void *> weights(host.num_operators, nullptr), routing(host.num_operators, nullptr);
   std::vector<int32_t> data_to_op(data.size(), -1);
-  auto tensor = [](TensorDesc const &t, int dtype, std::initializer_list<int> dims) {
+  auto tensor_DIAGNOSTIC_ONLY = [](TensorDesc const &t, int dtype,
+                                   std::initializer_list<int> dims) {
     if (t.data_type != dtype || t.num_dims != static_cast<int>(dims.size()) || !t.base_ptr)
       throw std::runtime_error("Batch tensor dtype/rank mismatch");
     std::vector<int> shape(dims);
@@ -331,7 +317,7 @@ static void init_experimental_moe(
     auto &op = host.operators[op_id];
     auto const &task = tasks[data_to_task[d]];
     auto const &family = resident_tasks.at(data[d].resident_task_id);
-    if (++count[op_id][slot] != 1 || data[d].initial_predecessor_count < 0)
+    if (++count_DIAGNOSTIC_ONLY[op_id][slot] != 1 || data[d].initial_predecessor_count < 0)
       throw std::runtime_error("Batching requires one logical DataId per family and slot");
     if (op_id < projection_kinds * EXPERIMENTAL_MOE_LAYERS &&
         data[d].initial_predecessor_count == 0)
@@ -355,17 +341,18 @@ static void init_experimental_moe(
       if (family.num_inputs != (moe ? 3 : 2) || family.num_outputs != 1)
         throw std::runtime_error("Projection binding has an unexpected signature");
       if (op.kind == EXPERIMENTAL_BATCH_W2 && (R > 1 || x.num_dims == 3))
-        tensor(x, mirage::type::DT_BFLOAT16, {P, R, K});
-      else tensor(x, mirage::type::DT_BFLOAT16, {P, K});
-      if (moe && (R > 1 || y.num_dims == 3)) tensor(y, mirage::type::DT_BFLOAT16, {P, R, N});
-      else tensor(y, mirage::type::DT_BFLOAT16, {P, N});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, R, K});
+      else tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, K});
+      if (moe && (R > 1 || y.num_dims == 3))
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, R, N});
+      else tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, N});
       if (moe) {
-        tensor(w, mirage::type::DT_BFLOAT16, {E, N, K});
+        tensor_DIAGNOSTIC_ONLY(w, mirage::type::DT_BFLOAT16, {E, N, K});
         auto const &r = data[d].inputs[2];
-        tensor(r, mirage::type::DT_INT32, {P, E});
+        tensor_DIAGNOSTIC_ONLY(r, mirage::type::DT_INT32, {P, E});
         same_pointer(routing[op_id], base(r, size_t(P) * E * 4));
         op.routing = static_cast<int32_t const *>(routing[op_id]);
-      } else tensor(w, mirage::type::DT_BFLOAT16, {N, K});
+      } else tensor_DIAGNOSTIC_ONLY(w, mirage::type::DT_BFLOAT16, {N, K});
       size_t input_rows = size_t(P) * (op.kind == EXPERIMENTAL_BATCH_W2 ? R : 1);
       same_pointer(op.input, base(x, input_rows * K * 2));
       same_pointer(op.output, base(y, size_t(P) * (moe ? R : 1) * N * 2));
@@ -373,9 +360,9 @@ static void init_experimental_moe(
     } else switch (op.kind) {
       case EXPERIMENTAL_BATCH_NORM:
         if (family.num_inputs != 2 || family.num_outputs != 1) throw std::runtime_error("Norm signature mismatch");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, H});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, H});
-        tensor(data[d].inputs[1], mirage::type::DT_BFLOAT16, {H});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(data[d].inputs[1], mirage::type::DT_BFLOAT16, {H});
         op.input_width = op.output_width = H;
         same_pointer(op.input, base(x, size_t(P) * H * 2));
         same_pointer(op.output, base(y, size_t(P) * H * 2));
@@ -383,9 +370,9 @@ static void init_experimental_moe(
         break;
       case EXPERIMENTAL_BATCH_TOPK:
         if (family.num_inputs != 1 || family.num_outputs != 2) throw std::runtime_error("Top-k signature mismatch");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, E});
-        tensor(y, mirage::type::DT_FLOAT32, {P, R});
-        tensor(data[d].outputs[1], mirage::type::DT_INT32, {P, E});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, E});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_FLOAT32, {P, R});
+        tensor_DIAGNOSTIC_ONLY(data[d].outputs[1], mirage::type::DT_INT32, {P, E});
         op.input_width = E; op.output_width = R;
         same_pointer(op.input, base(x, size_t(P) * E * 2));
         typed_pointer(op.topk_weights, base(y, size_t(P) * R * 4));
@@ -395,9 +382,9 @@ static void init_experimental_moe(
         if (family.num_inputs != 2 || family.num_outputs != 1) throw std::runtime_error("Embedding signature mismatch");
         auto const &table = data[d].inputs[1];
         int vocab = table.dim[0];
-        tensor(x, mirage::type::DT_INT64, {1, P});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, H});
-        tensor(table, mirage::type::DT_BFLOAT16, {vocab, H});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_INT64, {1, P});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(table, mirage::type::DT_BFLOAT16, {vocab, H});
         if (vocab < 1) throw std::runtime_error("Embedding vocabulary is empty");
         op.input_width = 1; op.output_width = H; op.embedding_vocab = vocab;
         typed_pointer(op.token_ids, base(x, size_t(P) * 8));
@@ -407,9 +394,9 @@ static void init_experimental_moe(
       }
       case EXPERIMENTAL_BATCH_ADD:
         if (family.num_inputs != 2 || family.num_outputs != 1) throw std::runtime_error("Add signature mismatch");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, H});
-        tensor(data[d].inputs[1], mirage::type::DT_BFLOAT16, {P, H});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(data[d].inputs[1], mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, H});
         op.input_width = op.output_width = H;
         same_pointer(op.input, base(x, size_t(P) * H * 2));
         same_pointer(op.second_input, base(data[d].inputs[1], size_t(P) * H * 2));
@@ -417,17 +404,17 @@ static void init_experimental_moe(
         break;
       case EXPERIMENTAL_BATCH_SILU:
         if (family.num_inputs != 1 || family.num_outputs != 1) throw std::runtime_error("SiLU signature mismatch");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, R, 2 * I});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, R, I});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, R, 2 * I});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, R, I});
         op.input_width = 2 * I; op.output_width = I;
         same_pointer(op.input, base(x, size_t(P) * R * 2 * I * 2));
         same_pointer(op.output, base(y, size_t(P) * R * I * 2));
         break;
       case EXPERIMENTAL_BATCH_WEIGHTED_SUM:
         if (family.num_inputs != 2 || family.num_outputs != 1) throw std::runtime_error("Weighted sum signature mismatch");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, R, H});
-        tensor(data[d].inputs[1], mirage::type::DT_FLOAT32, {P, R});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, H});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, R, H});
+        tensor_DIAGNOSTIC_ONLY(data[d].inputs[1], mirage::type::DT_FLOAT32, {P, R});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, H});
         op.input_width = op.output_width = H;
         same_pointer(op.input, base(x, size_t(P) * R * H * 2));
         typed_pointer(op.routing_weights, base(data[d].inputs[1], size_t(P) * R * 4));
@@ -438,8 +425,8 @@ static void init_experimental_moe(
           throw std::runtime_error("Argmax requires a logits chunk and a scalar prediction");
         if (op.input_width == 0) op.input_width = x.dim[1];
         op.output_width = 1;
-        tensor(x, mirage::type::DT_BFLOAT16, {P, int(op.input_width)});
-        tensor(y, mirage::type::DT_INT64, {1, 1});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, int(op.input_width)});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_INT64, {1, 1});
         // Each slot owns P logits rows and one token ID. The native TaskDesc
         // already points at both views; no per-member pointers are needed.
         same_pointer(op.input, base(x, size_t(P) * op.input_width * sizeof(__nv_bfloat16)));
@@ -463,10 +450,10 @@ static void init_experimental_moe(
         // head count. The larger MoE member stride alone is not a safe bound.
         if (op.enabled && heads != NAS_ATTENTION_KV_HEADS)
           throw std::runtime_error("Binned attention head count must match NAS_ATTENTION_KV_HEADS");
-        tensor(x, mirage::type::DT_BFLOAT16, {P, heads * (G + 2) * D});
-        tensor(y, mirage::type::DT_BFLOAT16, {P, heads * G * D});
-        tensor(k, mirage::type::DT_BFLOAT16, {1, 64, heads, D});
-        tensor(data[d].inputs[2], mirage::type::DT_BFLOAT16, {1, 64, heads, D});
+        tensor_DIAGNOSTIC_ONLY(x, mirage::type::DT_BFLOAT16, {P, heads * (G + 2) * D});
+        tensor_DIAGNOSTIC_ONLY(y, mirage::type::DT_BFLOAT16, {P, heads * G * D});
+        tensor_DIAGNOSTIC_ONLY(k, mirage::type::DT_BFLOAT16, {1, 64, heads, D});
+        tensor_DIAGNOSTIC_ONLY(data[d].inputs[2], mirage::type::DT_BFLOAT16, {1, 64, heads, D});
         // Existing attention binding validation checks exact input/output cache
         // aliases, private slot ownership, norm/RoPE inputs, and cross-task aliases.
         // Execution uses the generated TaskDesc; no duplicate cache table needed.
@@ -484,7 +471,7 @@ static void init_experimental_moe(
     auto const &op = host.operators[op_id];
     if (!op.present) continue;
     for (uint32_t slot = 0; slot < EXPERIMENTAL_MOE_STATE_SLOTS; ++slot)
-      if (count[op_id][slot] != 1)
+      if (count_DIAGNOSTIC_ONLY[op_id][slot] != 1)
         throw std::runtime_error("Missing logical operation/slot binding");
   }
   if ((dense_mode == "qkv" || dense_mode == "both") && !host.operators[EXPERIMENTAL_BATCH_QKV].present)

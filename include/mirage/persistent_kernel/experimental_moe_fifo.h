@@ -70,11 +70,11 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     ExperimentalMoePendingSlot const (&pending)[EXPERIMENTAL_MOE_STATE_SLOTS],
     ExperimentalBatchOperator const (&operators)[EXPERIMENTAL_BATCH_OPERATORS],
     ExperimentalMoeFifo const &fifo, unsigned long long now,
-    uint32_t eligible_ops = ~0u,
-    ExperimentalMoeSelectionTiming *timing = nullptr,
+    uint32_t eligible_ops_TEST_ONLY = ~0u,
+    ExperimentalMoeSelectionTiming *timing_DIAGNOSTIC_ONLY = nullptr,
     unsigned long long *next_bin_deadline = nullptr) {
-#ifndef NAS_INVESTIGATE_ALL_ROWS
-  (void)eligible_ops;
+#ifndef NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY
+  (void)eligible_ops_TEST_ONLY;
 #endif
 #if NAS_FIFO_CACHE_OLDEST
   (void)pending;
@@ -82,20 +82,20 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
 #if NAS_FIFO_HOT_RECORDS
   (void)operators;
 #endif
-  experimental_moe_selection_stamp(timing, 0);
+  experimental_moe_selection_stamp_DIAGNOSTIC_ONLY(timing_DIAGNOSTIC_ONLY, 0);
   ExperimentalMoeSelection selected;
   uint64_t best_time = UINT64_MAX;
   uint32_t best_key = UINT32_MAX;
   unsigned long long earliest_deadline = EXPERIMENTAL_MOE_NO_DEADLINE;
-  experimental_moe_selection_stamp(timing, 1);
+  experimental_moe_selection_stamp_DIAGNOSTIC_ONLY(timing_DIAGNOSTIC_ONLY, 1);
 
   for (uint32_t i = 0; i < fifo.active_count; ++i) {
 #if NAS_FIFO_HOT_RECORDS
     auto const &bin = fifo.active[i];
     uint32_t key = bin.key;
     uint32_t op_id = key / EXPERIMENTAL_MOE_EXPERTS;
-#ifdef NAS_INVESTIGATE_ALL_ROWS
-    if ((eligible_ops & (1u << op_id)) == 0u) continue;
+#ifdef NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY
+    if ((eligible_ops_TEST_ONLY & (1u << op_id)) == 0u) continue;
 #endif
     uint32_t count = bin.count;
     uint64_t oldest = bin.oldest;
@@ -112,8 +112,8 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
     // take its ordinary-worker path and present is checked before FIFO append.
     // These operator fields are immutable during a run. Dynamic cohort gating
     // below still applies; it is not a static validity check.
-#ifdef NAS_INVESTIGATE_ALL_ROWS
-    if ((eligible_ops & (1u << op_id)) == 0u) continue;
+#ifdef NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY
+    if ((eligible_ops_TEST_ONLY & (1u << op_id)) == 0u) continue;
 #endif
     uint32_t count = fifo.count[key];
 #if NAS_FIFO_CACHE_OLDEST
@@ -144,11 +144,11 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
       selected.op_id = op_id;
       selected.expert = key % EXPERIMENTAL_MOE_EXPERTS;
       selected.group_count = count;
-      selected.reason = threshold ? 1u : 2u;
+      selected.reason_DIAGNOSTIC_ONLY = threshold ? 1u : 2u;
       selected.active_bin_index = i;
     }
   }
-  experimental_moe_selection_stamp(timing, 2);
+  experimental_moe_selection_stamp_DIAGNOSTIC_ONLY(timing_DIAGNOSTIC_ONLY, 2);
 
   if (selected.op_id >= 0) {
     uint32_t target = selected.group_count < EXPERIMENTAL_MOE_BATCH_CAPACITY
@@ -165,10 +165,11 @@ NAS_MOE_FIFO_INLINE ExperimentalMoeSelection experimental_moe_select_fifo(
   } else if (next_bin_deadline != nullptr) {
     *next_bin_deadline = earliest_deadline;
   }
-  experimental_moe_selection_stamp(timing, 3);
-  if (timing != nullptr) {
-    timing->groups = fifo.active_count;
-    timing->boundary[4] = timing->boundary[3]; // No per-selection reset.
+  experimental_moe_selection_stamp_DIAGNOSTIC_ONLY(timing_DIAGNOSTIC_ONLY, 3);
+  if (timing_DIAGNOSTIC_ONLY != nullptr) {
+    timing_DIAGNOSTIC_ONLY->groups_DIAGNOSTIC_ONLY = fifo.active_count;
+    timing_DIAGNOSTIC_ONLY->boundary_DIAGNOSTIC_ONLY[4] =
+        timing_DIAGNOSTIC_ONLY->boundary_DIAGNOSTIC_ONLY[3]; // No per-selection reset.
   }
   return selected;
 }

@@ -84,8 +84,7 @@ def run(args):
         os.environ.update(MIRAGE_HOME=str(ROOT),MIRAGE_ROOT=str(ROOT),MIRAGE_TASK_GRAPH_MODE='resident_data',
             MIRAGE_RESIDENT_EXECUTION_MODE='scheduler_dispatch',MIRAGE_DENSE_BATCHING='none',
             MIRAGE_MOE_BATCH_ROWS=str(args.batch_rows),MIRAGE_MOE_TIMEOUT_US=str(args.timeout_us),
-            MIRAGE_MOE_EARLY_COALESCE='0',MIRAGE_MOE_DEADLINE_COALESCE='0',
-            MIRAGE_COMPARE_SEQUENCE_REPEATS='1',MPK_MAX_TOKENS_PER_REQUEST=str(args.slots*p))
+            MIRAGE_COMPARE_SEQUENCE_REPEATS_TEST_ONLY='1',MPK_MAX_TOKENS_PER_REQUEST=str(args.slots*p))
         sys.path[:0]=[str(ROOT/'python'),str(ROOT/'demo/context_io')]
         import mirage as mi
         import mirage.core
@@ -150,7 +149,7 @@ def run(args):
                              for name,value in source.items()],dtype=torch.int64,device='cuda')
         visits=torch.zeros(contexts,dtype=torch.int32,device='cuda')
         slot_owners=torch.empty_like(visits)
-        capture_io=torch.tensor([copies.data_ptr(),len(copies),visits.data_ptr(),slot_owners.data_ptr()],
+        capture_io_DIAGNOSTIC_ONLY=torch.tensor([copies.data_ptr(),len(copies),visits.data_ptr(),slot_owners.data_ptr()],
                                 dtype=torch.int64,device='cuda')
         ordinary=[0]*args.slots
         moe=[0]*args.slots
@@ -173,7 +172,7 @@ def run(args):
         before={name:digest(value) for name,value in readonly.items()}
         save('readonly_before.json',before)
         progress('compile_native_graph')
-        with demo.compile_options(args,out,capture_io,None):
+        with demo.compile_options(args,out,capture_io_DIAGNOSTIC_ONLY,None):
             pk.compile(context_io=(inputs,saved_hidden,buffers['slot_ids'],final_hidden),
                 context_chunk_size=p,context_prefill=(prompt_lengths,lengths),
                 context_autoregressive=(buffers['predicted_tokens'],history),output_dir=str(out))

@@ -13,218 +13,252 @@
 // and slot restart follows W2 retirement. It is not a generic overlapping-DAG
 // accounting scheme. "Other active" is the residual ownership population; an
 // ordinary consumer may already execute while its producer remains unretired.
-#ifdef NAS_MOE_OCCUPANCY
+#ifdef NAS_MOE_OCCUPANCY_DIAGNOSTIC_ONLY
 
-#ifndef NAS_MOE_OCCUPANCY_INTERVAL_NS
-#define NAS_MOE_OCCUPANCY_INTERVAL_NS 1000000ULL
+#ifndef NAS_MOE_OCCUPANCY_INTERVAL_NS_DIAGNOSTIC_ONLY
+#define NAS_MOE_OCCUPANCY_INTERVAL_NS_DIAGNOSTIC_ONLY 1000000ULL
 #endif
 
-__device__ __forceinline__ unsigned long long nas_moe_occupancy_clock() {
-  unsigned long long now;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now) :: "memory");
-  return now;
+__device__ __forceinline__ unsigned long long nas_moe_occupancy_clock_DIAGNOSTIC_ONLY() {
+  unsigned long long now_DIAGNOSTIC_ONLY;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now_DIAGNOSTIC_ONLY)::"memory");
+  return now_DIAGNOSTIC_ONLY;
 }
 
-struct NasMoeOccupancy {
+struct NasMoeOccupancy_DIAGNOSTIC_ONLY {
   using Counter = unsigned long long;
-  static constexpr Counter WORDS = 32;
-  static constexpr Counter SAVED_STRIDE = 128;
+  static constexpr Counter WORDS_DIAGNOSTIC_ONLY = 32;
+  static constexpr Counter SAVED_STRIDE_DIAGNOSTIC_ONLY = 128;
 
   enum SnapshotKind : Counter {
     INITIAL = 0, BOOTSTRAP = 1, PROGRESS = 2, TIME = 3, FINAL = 4,
     ADMISSION_CLOSED = 5,
   };
 
-  Counter *buffer;
-  Counter slots, contexts, start_ns, last_ns, last_snapshot_ns;
-  Counter records = 0, saved = 0, admitted = 0, active = 0;
-  Counter pending[2] = {}, in_flight[2] = {};
-  Counter pending_area[2] = {}, in_flight_area[2] = {};
-  Counter active_area = 0, absolute_difference_area = 0;
-  Counter squared_difference_area = 0;
-  Counter batches[2] = {}, rows[2] = {}, full_batches[2] = {};
-  Counter timeout_batches[2] = {}, threshold_batches[2] = {};
-  Counter ready_rows[2] = {}, retired_rows[2] = {}, retired_batches[2] = {};
+  Counter *buffer_DIAGNOSTIC_ONLY;
+  Counter slots_DIAGNOSTIC_ONLY, contexts_DIAGNOSTIC_ONLY, start_ns_DIAGNOSTIC_ONLY,
+      last_ns_DIAGNOSTIC_ONLY, last_snapshot_ns_DIAGNOSTIC_ONLY;
+  Counter records_DIAGNOSTIC_ONLY = 0, saved_DIAGNOSTIC_ONLY = 0, admitted_DIAGNOSTIC_ONLY = 0,
+          active_DIAGNOSTIC_ONLY = 0;
+  Counter pending_DIAGNOSTIC_ONLY[2] = {}, in_flight_DIAGNOSTIC_ONLY[2] = {};
+  Counter pending_area_DIAGNOSTIC_ONLY[2] = {}, in_flight_area_DIAGNOSTIC_ONLY[2] = {};
+  Counter active_area_DIAGNOSTIC_ONLY = 0, absolute_difference_area_DIAGNOSTIC_ONLY = 0;
+  Counter squared_difference_area_DIAGNOSTIC_ONLY = 0;
+  Counter batches_DIAGNOSTIC_ONLY[2] = {}, rows_DIAGNOSTIC_ONLY[2] = {},
+          full_batches_DIAGNOSTIC_ONLY[2] = {};
+  Counter timeout_batches_DIAGNOSTIC_ONLY[2] = {}, threshold_batches_DIAGNOSTIC_ONLY[2] = {};
+  Counter ready_rows_DIAGNOSTIC_ONLY[2] = {}, retired_rows_DIAGNOSTIC_ONLY[2] = {},
+          retired_batches_DIAGNOSTIC_ONLY[2] = {};
 
-  __device__ __forceinline__ NasMoeOccupancy(int num_slots, int num_contexts)
-      : slots(num_slots), contexts(num_contexts) {
-    static_assert(NAS_MOE_OCCUPANCY_CAPACITY > 0,
+  __device__ __forceinline__ NasMoeOccupancy_DIAGNOSTIC_ONLY(int num_slots, int num_contexts)
+      : slots_DIAGNOSTIC_ONLY(num_slots), contexts_DIAGNOSTIC_ONLY(num_contexts) {
+    static_assert(NAS_MOE_OCCUPANCY_CAPACITY_DIAGNOSTIC_ONLY > 0,
                   "Occupancy output needs at least one record");
-    require_request_slot_invariant(num_slots > 0 && num_contexts >= 0);
-    buffer = reinterpret_cast<Counter *>(NAS_MOE_OCCUPANCY_ADDRESS);
-    buffer[6] = 0u; // Clear publication before this invocation writes records.
-    start_ns = last_ns = last_snapshot_ns = nas_moe_occupancy_clock();
-    snapshot(INITIAL);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(num_slots > 0 && num_contexts >= 0);
+    buffer_DIAGNOSTIC_ONLY = reinterpret_cast<Counter *>(NAS_MOE_OCCUPANCY_ADDRESS_DIAGNOSTIC_ONLY);
+    buffer_DIAGNOSTIC_ONLY[6] = 0u; // Clear publication before this invocation writes records.
+    start_ns_DIAGNOSTIC_ONLY = last_ns_DIAGNOSTIC_ONLY = last_snapshot_ns_DIAGNOSTIC_ONLY =
+        nas_moe_occupancy_clock_DIAGNOSTIC_ONLY();
+    snapshot_DIAGNOSTIC_ONLY(INITIAL);
   }
 
   // Integrate the OLD populations up to the transition's timestamp. Integrals
   // are exact for the explicitly placed observation hooks, including long
   // intervals with no scheduler progress. No periodic polling is necessary.
-  __device__ __forceinline__ void integrate(Counter now) {
-    require_request_slot_invariant(now >= last_ns);
-    Counter elapsed = now - last_ns;
-    for (int stage = 0; stage < 2; stage++) {
-      pending_area[stage] += pending[stage] * elapsed;
-      in_flight_area[stage] += in_flight[stage] * elapsed;
+  __device__ __forceinline__ void integrate_DIAGNOSTIC_ONLY(Counter now_DIAGNOSTIC_ONLY) {
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        now_DIAGNOSTIC_ONLY >= last_ns_DIAGNOSTIC_ONLY);
+    Counter elapsed_DIAGNOSTIC_ONLY = now_DIAGNOSTIC_ONLY - last_ns_DIAGNOSTIC_ONLY;
+    for (int stage_DIAGNOSTIC_ONLY = 0; stage_DIAGNOSTIC_ONLY < 2; stage_DIAGNOSTIC_ONLY++) {
+      pending_area_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] +=
+          pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] * elapsed_DIAGNOSTIC_ONLY;
+      in_flight_area_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] +=
+          in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] * elapsed_DIAGNOSTIC_ONLY;
     }
-    active_area += active * elapsed;
-    Counter difference = pending[0] >= pending[1]
-                             ? pending[0] - pending[1]
-                             : pending[1] - pending[0];
-    absolute_difference_area += difference * elapsed;
-    squared_difference_area += difference * difference * elapsed;
-    last_ns = now;
+    active_area_DIAGNOSTIC_ONLY += active_DIAGNOSTIC_ONLY * elapsed_DIAGNOSTIC_ONLY;
+    Counter difference_DIAGNOSTIC_ONLY = pending_DIAGNOSTIC_ONLY[0] >= pending_DIAGNOSTIC_ONLY[1]
+                             ? pending_DIAGNOSTIC_ONLY[0] - pending_DIAGNOSTIC_ONLY[1]
+                             : pending_DIAGNOSTIC_ONLY[1] - pending_DIAGNOSTIC_ONLY[0];
+    absolute_difference_area_DIAGNOSTIC_ONLY += difference_DIAGNOSTIC_ONLY * elapsed_DIAGNOSTIC_ONLY;
+    squared_difference_area_DIAGNOSTIC_ONLY +=
+        difference_DIAGNOSTIC_ONLY * difference_DIAGNOSTIC_ONLY * elapsed_DIAGNOSTIC_ONLY;
+    last_ns_DIAGNOSTIC_ONLY = now_DIAGNOSTIC_ONLY;
   }
 
-  __device__ __forceinline__ void validate() const {
-    require_request_slot_invariant(saved <= admitted && admitted <= contexts &&
-        active <= slots && active == admitted - saved);
-    Counter tracked = 0;
-    for (int stage = 0; stage < 2; stage++) {
-      require_request_slot_invariant(ready_rows[stage] >= rows[stage] &&
-          rows[stage] >= retired_rows[stage] &&
-          pending[stage] == ready_rows[stage] - rows[stage] &&
-          in_flight[stage] == rows[stage] - retired_rows[stage]);
-      tracked += pending[stage] + in_flight[stage];
+  __device__ __forceinline__ void validate_DIAGNOSTIC_ONLY() const {
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        saved_DIAGNOSTIC_ONLY <= admitted_DIAGNOSTIC_ONLY &&
+        admitted_DIAGNOSTIC_ONLY <= contexts_DIAGNOSTIC_ONLY &&
+        active_DIAGNOSTIC_ONLY <= slots_DIAGNOSTIC_ONLY &&
+        active_DIAGNOSTIC_ONLY == admitted_DIAGNOSTIC_ONLY - saved_DIAGNOSTIC_ONLY);
+    Counter tracked_DIAGNOSTIC_ONLY = 0;
+    for (int stage_DIAGNOSTIC_ONLY = 0; stage_DIAGNOSTIC_ONLY < 2; stage_DIAGNOSTIC_ONLY++) {
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          ready_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] >=
+              rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] &&
+          rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] >=
+              retired_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] &&
+          pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] ==
+              ready_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] -
+              rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] &&
+          in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] ==
+              rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] -
+              retired_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]);
+      tracked_DIAGNOSTIC_ONLY += pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] +
+                                 in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY];
     }
     // All other active slots are in ordinary tasks or waiting for their slot
     // completion/control handling. No context can occupy two measured stages.
-    require_request_slot_invariant(tracked <= active);
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        tracked_DIAGNOSTIC_ONLY <= active_DIAGNOSTIC_ONLY);
   }
 
-  __device__ __forceinline__ void snapshot(SnapshotKind kind) {
-    Counter index = records++;
-    last_snapshot_ns = last_ns;
-    if (index >= NAS_MOE_OCCUPANCY_CAPACITY) return;
-    Counter *record = buffer + (index + 1) * WORDS;
-    record[0] = last_ns;
-    record[1] = kind;
-    record[2] = saved;
-    record[3] = admitted;
-    record[4] = active;
-    record[5] = pending[0];
-    record[6] = pending[1];
-    record[7] = in_flight[0];
-    record[8] = in_flight[1];
-    record[9] = pending_area[0];
-    record[10] = pending_area[1];
-    record[11] = in_flight_area[0];
-    record[12] = in_flight_area[1];
-    record[13] = active_area;
-    record[14] = absolute_difference_area;
-    record[15] = squared_difference_area;
-    record[16] = batches[0];
-    record[17] = batches[1];
-    record[18] = rows[0];
-    record[19] = rows[1];
-    record[20] = full_batches[0];
-    record[21] = full_batches[1];
-    record[22] = timeout_batches[0];
-    record[23] = timeout_batches[1];
-    record[24] = threshold_batches[0];
-    record[25] = threshold_batches[1];
-    record[26] = ready_rows[0];
-    record[27] = ready_rows[1];
-    record[28] = retired_rows[0];
-    record[29] = retired_rows[1];
-    record[30] = retired_batches[0];
-    record[31] = retired_batches[1];
+  __device__ __forceinline__ void snapshot_DIAGNOSTIC_ONLY(SnapshotKind kind) {
+    Counter index_DIAGNOSTIC_ONLY = records_DIAGNOSTIC_ONLY++;
+    last_snapshot_ns_DIAGNOSTIC_ONLY = last_ns_DIAGNOSTIC_ONLY;
+    if (index_DIAGNOSTIC_ONLY >= NAS_MOE_OCCUPANCY_CAPACITY_DIAGNOSTIC_ONLY) return;
+    Counter *record_DIAGNOSTIC_ONLY =
+        buffer_DIAGNOSTIC_ONLY + (index_DIAGNOSTIC_ONLY + 1) * WORDS_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[0] = last_ns_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[1] = kind;
+    record_DIAGNOSTIC_ONLY[2] = saved_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[3] = admitted_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[4] = active_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[5] = pending_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[6] = pending_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[7] = in_flight_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[8] = in_flight_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[9] = pending_area_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[10] = pending_area_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[11] = in_flight_area_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[12] = in_flight_area_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[13] = active_area_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[14] = absolute_difference_area_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[15] = squared_difference_area_DIAGNOSTIC_ONLY;
+    record_DIAGNOSTIC_ONLY[16] = batches_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[17] = batches_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[18] = rows_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[19] = rows_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[20] = full_batches_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[21] = full_batches_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[22] = timeout_batches_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[23] = timeout_batches_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[24] = threshold_batches_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[25] = threshold_batches_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[26] = ready_rows_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[27] = ready_rows_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[28] = retired_rows_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[29] = retired_rows_DIAGNOSTIC_ONLY[1];
+    record_DIAGNOSTIC_ONLY[30] = retired_batches_DIAGNOSTIC_ONLY[0];
+    record_DIAGNOSTIC_ONLY[31] = retired_batches_DIAGNOSTIC_ONLY[1];
   }
 
-  __device__ __forceinline__ void maybe_time_snapshot() {
+  __device__ __forceinline__ void maybe_time_snapshot_DIAGNOSTIC_ONLY() {
     // Opportunistic time snapshots use an existing transition's timestamp.
     // Their spacing may exceed the interval during idle periods; the integrals
     // still cover the entire interval. Set the interval to zero to disable.
-    if (NAS_MOE_OCCUPANCY_INTERVAL_NS != 0u &&
-        last_ns - last_snapshot_ns >= NAS_MOE_OCCUPANCY_INTERVAL_NS) {
-      snapshot(TIME);
+    if (NAS_MOE_OCCUPANCY_INTERVAL_NS_DIAGNOSTIC_ONLY != 0u &&
+        last_ns_DIAGNOSTIC_ONLY - last_snapshot_ns_DIAGNOSTIC_ONLY >=
+            NAS_MOE_OCCUPANCY_INTERVAL_NS_DIAGNOSTIC_ONLY) {
+      snapshot_DIAGNOSTIC_ONLY(TIME);
     }
   }
 
-  __device__ __forceinline__ void ready(uint32_t stage) {
-    require_request_slot_invariant(stage < 2u);
+  __device__ __forceinline__ void ready_DIAGNOSTIC_ONLY(uint32_t stage_DIAGNOSTIC_ONLY) {
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(stage_DIAGNOSTIC_ONLY < 2u);
     // Retirement may already have been observed after the decision timestamp.
-    integrate(nas_moe_occupancy_clock());
-    pending[stage]++;
-    ready_rows[stage]++;
-    validate();
-    maybe_time_snapshot();
+    integrate_DIAGNOSTIC_ONLY(nas_moe_occupancy_clock_DIAGNOSTIC_ONLY());
+    pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]++;
+    ready_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]++;
+    validate_DIAGNOSTIC_ONLY();
+    maybe_time_snapshot_DIAGNOSTIC_ONLY();
   }
 
-  __device__ __forceinline__ void dispatch(
-      uint32_t stage, uint32_t count, uint32_t reason) {
-    require_request_slot_invariant(stage < 2u && count > 0u &&
-        count <= EXPERIMENTAL_MOE_BATCH_CAPACITY && pending[stage] >= count &&
-        (reason == 1u || reason == 2u));
-    integrate(nas_moe_occupancy_clock());
+  __device__ __forceinline__ void dispatch_DIAGNOSTIC_ONLY(
+      uint32_t stage_DIAGNOSTIC_ONLY, uint32_t count, uint32_t reason) {
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        stage_DIAGNOSTIC_ONLY < 2u && count > 0u && count <= EXPERIMENTAL_MOE_BATCH_CAPACITY &&
+        pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] >= count && (reason == 1u || reason == 2u));
+    integrate_DIAGNOSTIC_ONLY(nas_moe_occupancy_clock_DIAGNOSTIC_ONLY());
     // Observation boundary: all selected pending flags have just been cleared.
     // Treat this short clear loop as one batch transition, before publication.
-    pending[stage] -= count;
-    in_flight[stage] += count;
-    batches[stage]++;
-    rows[stage] += count;
-    full_batches[stage] += count == EXPERIMENTAL_MOE_BATCH_CAPACITY;
-    threshold_batches[stage] += reason == 1u;
-    timeout_batches[stage] += reason == 2u;
-    validate();
-    maybe_time_snapshot();
+    pending_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] -= count;
+    in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += count;
+    batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]++;
+    rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += count;
+    full_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += count == EXPERIMENTAL_MOE_BATCH_CAPACITY;
+    threshold_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += reason == 1u;
+    timeout_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += reason == 2u;
+    validate_DIAGNOSTIC_ONLY();
+    maybe_time_snapshot_DIAGNOSTIC_ONLY();
   }
 
-  __device__ __forceinline__ void retire(uint32_t stage, uint32_t count) {
-    require_request_slot_invariant(stage < 2u && count > 0u &&
-                                   in_flight[stage] >= count);
-    integrate(nas_moe_occupancy_clock());
+  __device__ __forceinline__ void retire_DIAGNOSTIC_ONLY(uint32_t stage_DIAGNOSTIC_ONLY, uint32_t count) {
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        stage_DIAGNOSTIC_ONLY < 2u && count > 0u &&
+        in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] >= count);
+    integrate_DIAGNOSTIC_ONLY(nas_moe_occupancy_clock_DIAGNOSTIC_ONLY());
     // All logical members have been released and the descriptor is now free.
-    in_flight[stage] -= count;
-    retired_rows[stage] += count;
-    retired_batches[stage]++;
-    validate();
-    maybe_time_snapshot();
+    in_flight_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] -= count;
+    retired_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] += count;
+    retired_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]++;
+    validate_DIAGNOSTIC_ONLY();
+    maybe_time_snapshot_DIAGNOSTIC_ONLY();
   }
 
-  __device__ __forceinline__ void control(
+  __device__ __forceinline__ void control_DIAGNOSTIC_ONLY(
       uint32_t new_active, uint32_t new_admitted, bool bootstrap) {
-    integrate(nas_moe_occupancy_clock());
-    bool admission_just_closed = admitted < contexts && new_admitted == contexts;
+    integrate_DIAGNOSTIC_ONLY(nas_moe_occupancy_clock_DIAGNOSTIC_ONLY());
+    bool admission_just_closed_DIAGNOSTIC_ONLY =
+        admitted_DIAGNOSTIC_ONLY < contexts_DIAGNOSTIC_ONLY && new_admitted == contexts_DIAGNOSTIC_ONLY;
     // Called only for bootstrap or a slot completion. Stores that save the old
     // result and admit its replacement have finished when this hook executes.
-    if (!bootstrap) saved++;
-    active = new_active;
-    admitted = new_admitted;
-    validate();
-    if (bootstrap) snapshot(BOOTSTRAP);
-    else if (admission_just_closed) snapshot(ADMISSION_CLOSED);
-    else if (saved % SAVED_STRIDE == 0u) snapshot(PROGRESS);
-    else maybe_time_snapshot();
+    if (!bootstrap) saved_DIAGNOSTIC_ONLY++;
+    active_DIAGNOSTIC_ONLY = new_active;
+    admitted_DIAGNOSTIC_ONLY = new_admitted;
+    validate_DIAGNOSTIC_ONLY();
+    if (bootstrap) snapshot_DIAGNOSTIC_ONLY(BOOTSTRAP);
+    else if (admission_just_closed_DIAGNOSTIC_ONLY) snapshot_DIAGNOSTIC_ONLY(ADMISSION_CLOSED);
+    else if (saved_DIAGNOSTIC_ONLY % SAVED_STRIDE_DIAGNOSTIC_ONLY == 0u)
+      snapshot_DIAGNOSTIC_ONLY(PROGRESS);
+    else maybe_time_snapshot_DIAGNOSTIC_ONLY();
   }
 
-  __device__ __forceinline__ void finish() {
-    integrate(nas_moe_occupancy_clock());
-    validate();
-    require_request_slot_invariant(saved == contexts && admitted == contexts &&
-        active == 0u && pending[0] == 0u && pending[1] == 0u &&
-        in_flight[0] == 0u && in_flight[1] == 0u);
-    for (int stage = 0; stage < 2; stage++) {
-      require_request_slot_invariant(ready_rows[stage] == contexts &&
-          rows[stage] == contexts && retired_rows[stage] == contexts &&
-          batches[stage] == retired_batches[stage] &&
-          batches[stage] == threshold_batches[stage] + timeout_batches[stage]);
+  __device__ __forceinline__ void finish_DIAGNOSTIC_ONLY() {
+    integrate_DIAGNOSTIC_ONLY(nas_moe_occupancy_clock_DIAGNOSTIC_ONLY());
+    validate_DIAGNOSTIC_ONLY();
+    require_request_slot_invariant_DIAGNOSTIC_ONLY(
+        saved_DIAGNOSTIC_ONLY == contexts_DIAGNOSTIC_ONLY &&
+        admitted_DIAGNOSTIC_ONLY == contexts_DIAGNOSTIC_ONLY && active_DIAGNOSTIC_ONLY == 0u &&
+        pending_DIAGNOSTIC_ONLY[0] == 0u && pending_DIAGNOSTIC_ONLY[1] == 0u &&
+        in_flight_DIAGNOSTIC_ONLY[0] == 0u && in_flight_DIAGNOSTIC_ONLY[1] == 0u);
+    for (int stage_DIAGNOSTIC_ONLY = 0; stage_DIAGNOSTIC_ONLY < 2; stage_DIAGNOSTIC_ONLY++) {
+      require_request_slot_invariant_DIAGNOSTIC_ONLY(
+          ready_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] == contexts_DIAGNOSTIC_ONLY &&
+          rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] == contexts_DIAGNOSTIC_ONLY &&
+          retired_rows_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] == contexts_DIAGNOSTIC_ONLY &&
+          batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] ==
+              retired_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] &&
+          batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] ==
+              threshold_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY] +
+                  timeout_batches_DIAGNOSTIC_ONLY[stage_DIAGNOSTIC_ONLY]);
     }
-    snapshot(FINAL);
-    buffer[0] = records;
-    buffer[1] = records > NAS_MOE_OCCUPANCY_CAPACITY;
-    buffer[2] = start_ns;
-    buffer[3] = last_ns;
-    buffer[4] = NAS_MOE_OCCUPANCY_CAPACITY;
-    buffer[5] = 1u; // Schema version: one header row and 32-word snapshots.
-    buffer[7] = WORDS;
-    buffer[8] = SAVED_STRIDE;
-    buffer[9] = NAS_MOE_OCCUPANCY_INTERVAL_NS;
-    buffer[10] = slots;
-    buffer[11] = contexts;
-    for (Counter i = 12; i < WORDS; i++) buffer[i] = 0u;
+    snapshot_DIAGNOSTIC_ONLY(FINAL);
+    buffer_DIAGNOSTIC_ONLY[0] = records_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[1] = records_DIAGNOSTIC_ONLY > NAS_MOE_OCCUPANCY_CAPACITY_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[2] = start_ns_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[3] = last_ns_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[4] = NAS_MOE_OCCUPANCY_CAPACITY_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[5] = 1u; // Schema version: one header row and 32-word snapshots.
+    buffer_DIAGNOSTIC_ONLY[7] = WORDS_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[8] = SAVED_STRIDE_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[9] = NAS_MOE_OCCUPANCY_INTERVAL_NS_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[10] = slots_DIAGNOSTIC_ONLY;
+    buffer_DIAGNOSTIC_ONLY[11] = contexts_DIAGNOSTIC_ONLY;
+    for (Counter i_DIAGNOSTIC_ONLY = 12; i_DIAGNOSTIC_ONLY < WORDS_DIAGNOSTIC_ONLY; i_DIAGNOSTIC_ONLY++)
+      buffer_DIAGNOSTIC_ONLY[i_DIAGNOSTIC_ONLY] = 0u;
     __threadfence();
-    buffer[6] = 1u; // Publish once; host synchronization is still required.
+    buffer_DIAGNOSTIC_ONLY[6] = 1u; // Publish once; host synchronization is still required.
   }
 };
 
@@ -232,13 +266,13 @@ struct NasMoeOccupancy {
 
 // Keep call sites readable. With instrumentation disabled the empty recorder
 // and all of these methods compile away, including their timestamp arguments.
-struct NasMoeOccupancy {
-  __device__ __forceinline__ NasMoeOccupancy(int, int) {}
-  __device__ __forceinline__ void ready(uint32_t) {}
-  __device__ __forceinline__ void dispatch(uint32_t, uint32_t, uint32_t) {}
-  __device__ __forceinline__ void retire(uint32_t, uint32_t) {}
-  __device__ __forceinline__ void control(uint32_t, uint32_t, bool) {}
-  __device__ __forceinline__ void finish() {}
+struct NasMoeOccupancy_DIAGNOSTIC_ONLY {
+  __device__ __forceinline__ NasMoeOccupancy_DIAGNOSTIC_ONLY(int, int) {}
+  __device__ __forceinline__ void ready_DIAGNOSTIC_ONLY(uint32_t) {}
+  __device__ __forceinline__ void dispatch_DIAGNOSTIC_ONLY(uint32_t, uint32_t, uint32_t) {}
+  __device__ __forceinline__ void retire_DIAGNOSTIC_ONLY(uint32_t, uint32_t) {}
+  __device__ __forceinline__ void control_DIAGNOSTIC_ONLY(uint32_t, uint32_t, bool) {}
+  __device__ __forceinline__ void finish_DIAGNOSTIC_ONLY() {}
 };
 
 #endif

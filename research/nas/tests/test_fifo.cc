@@ -103,7 +103,7 @@ std::vector<uint32_t> members(ExperimentalMoeSelection const &s) {
   return result;
 }
 void same(ExperimentalMoeSelection const &a, ExperimentalMoeSelection const &b) {
-  assert(a.op_id==b.op_id && a.expert==b.expert && a.reason==b.reason &&
+  assert(a.op_id==b.op_id && a.expert==b.expert && a.reason_DIAGNOSTIC_ONLY==b.reason_DIAGNOSTIC_ONLY &&
          a.group_count==b.group_count && a.count==b.count &&
          a.active_bin_index==b.active_bin_index && members(a)==members(b));
 }
@@ -209,7 +209,8 @@ int main() {
         auto const &q=queues.at(best_key);
         assert(uint32_t(f.selected.op_id)*128+f.selected.expert==best_key);
         assert(f.selected.group_count==q.size());
-        assert(f.selected.reason==(q.size()>=f.operators[best_key/128].threshold ? 1u : 2u));
+        assert(f.selected.reason_DIAGNOSTIC_ONLY ==
+               (q.size() >= f.operators[best_key / 128].threshold ? 1u : 2u));
         std::vector<uint32_t> expected(q.begin(),q.begin()+std::min<size_t>(16,q.size()));
         assert(members(f.selected)==expected);
         oversized += q.size()>16; selected_rows += f.selected.count;
@@ -239,7 +240,7 @@ int main() {
   auto long_deadline = now + f.operators[0].timeout_ns;
   step({SELECT,0,0,short_deadline-1});
   assert(f.selected.op_id == -1 && f.next_bin_deadline == short_deadline);
-#if !NAS_FIFO_SKIP_STATIC_CHECKS || defined(NAS_INVESTIGATE_ALL_ROWS)
+#if !NAS_FIFO_SKIP_STATIC_CHECKS || defined(NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY)
   // A due bin excluded by the selector's operation filters cannot wake it.
   auto filtered = std::make_unique<Fixture>(f);
   auto check_filtered = [&](uint32_t mask, unsigned long long expected) {
@@ -248,7 +249,7 @@ int main() {
         filtered->fifo, short_deadline, mask, nullptr, &deadline);
     assert(selected.op_id == -1 && deadline == expected);
   };
-#ifdef NAS_INVESTIGATE_ALL_ROWS
+#ifdef NAS_INVESTIGATE_ALL_ROWS_TEST_ONLY
   check_filtered(1u, long_deadline);
   check_filtered(0u, EXPERIMENTAL_MOE_NO_DEADLINE);
 #endif
@@ -260,11 +261,12 @@ int main() {
 #endif
 #endif
   step({SELECT,0,0,short_deadline});
-  assert(f.selected.op_id == 1 && f.selected.reason == 2);
+  assert(f.selected.op_id == 1 && f.selected.reason_DIAGNOSTIC_ONLY == 2);
   step({COMMIT,0,0,0});
   step({SELECT,0,0,now+999}); assert(f.selected.op_id==-1);
   assert(f.next_bin_deadline == long_deadline);
-  step({SELECT,0,0,now+1000}); assert(f.selected.reason==2);
+  step({SELECT, 0, 0, now + 1000});
+  assert(f.selected.reason_DIAGNOSTIC_ONLY == 2);
   step({COMMIT,0,0,0}); check();
 
   // Equal-time bins, reverse slot order, and >16 members. Check FIFO order,
@@ -299,7 +301,7 @@ int main() {
     assert(f.next_bin_deadline == remaining_deadline);
     step({SELECT,0,0,remaining_deadline-1}); assert(f.selected.op_id == -1);
     step({SELECT,0,0,remaining_deadline});
-    assert(f.selected.count==2 && f.selected.reason==2 &&
+    assert(f.selected.count==2 && f.selected.reason_DIAGNOSTIC_ONLY==2 &&
            f.selected.tokens[0]==2 && f.selected.tokens[1]==3);
     step({COMMIT,0,0,0}); check();
   }
@@ -351,7 +353,9 @@ int main() {
   uint64_t digest=14695981039346656037ull;
   auto mix=[&](uint32_t value) { digest=(digest^value)*1099511628211ull; };
   for (auto const &selected : selections) {
-    mix(uint32_t(selected.op_id)); mix(selected.expert); mix(selected.reason);
+    mix(uint32_t(selected.op_id));
+    mix(selected.expert);
+    mix(selected.reason_DIAGNOSTIC_ONLY);
     mix(selected.group_count); mix(selected.count); mix(selected.active_bin_index);
     for (uint32_t member : members(selected)) mix(member);
   }

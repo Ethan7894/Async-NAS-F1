@@ -81,9 +81,9 @@ void validate(Fixture const &f, ExperimentalMoeSelection const &result, bool gre
   }
   if (!winner) { assert(result.op_id == -1 && result.count == 0); return; }
   assert(result.op_id == int(key.first) && result.expert == key.second);
-  assert(result.second_expert == UINT32_MAX);
   assert(result.group_count == winner->members.size());
-  assert(result.reason == (winner->members.size() >= f.operators[key.first].threshold ? 1u : 2u));
+  assert(result.reason_DIAGNOSTIC_ONLY ==
+         (winner->members.size() >= f.operators[key.first].threshold ? 1u : 2u));
   auto expected = winner->members;
   if (!greedy)
     std::sort(expected.begin(),expected.end(),[&](uint32_t a,uint32_t b) {
@@ -146,6 +146,22 @@ int main() {
   auto owned = std::make_unique<Fixture>();
   auto &f = *owned; init(f);
   check(f,true); // Empty.
+
+  // Two experts in one layer own separate bins. Together they reach two rows,
+  // but neither meets its own threshold. Only the first one expires.
+  f.operators[0].threshold = 2;
+  for (uint32_t slot = 0; slot < 2; ++slot) {
+    auto &row = f.pending[slot];
+    row.pending_mask = 1;
+    row.op_id = 0;
+    row.experts[0][0] = 3 + slot;
+    row.ready_ns = NOW - 999;
+  }
+  check(f, true);
+  f.pending[0].ready_ns = NOW - 1000;
+  check(f, true);
+  f.operators[0].threshold = 8;
+
   // All tokens route to the same expert; valid top-k members stay distinct.
   // Newer low slots deliberately expose the change from oldest to first C.
   for (uint32_t slot = 0; slot < S; ++slot) {

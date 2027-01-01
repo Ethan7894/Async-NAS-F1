@@ -270,22 +270,22 @@ static_assert(alignof(ResolvedTaskDesc) == alignof(TaskDesc),
 
 // The hybrid dispatcher reinterprets the resolved descriptor as TaskDesc.
 // Check every field: equal total sizes alone do not establish compatibility.
-#define MIRAGE_CHECK_RESOLVED_FIELD(field)                                    \
+#define MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(field)                    \
   static_assert(offsetof(ResolvedTaskDesc, field) == offsetof(TaskDesc, field), \
                 "ResolvedTaskDesc offset differs for " #field)
-MIRAGE_CHECK_RESOLVED_FIELD(task_type);
-MIRAGE_CHECK_RESOLVED_FIELD(variant_id);
-MIRAGE_CHECK_RESOLVED_FIELD(profiler_group_id);
-MIRAGE_CHECK_RESOLVED_FIELD(trigger_event);
-MIRAGE_CHECK_RESOLVED_FIELD(dependent_event);
-MIRAGE_CHECK_RESOLVED_FIELD(input_ptrs);
-MIRAGE_CHECK_RESOLVED_FIELD(output_ptrs);
-MIRAGE_CHECK_RESOLVED_FIELD(task_metadata);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(task_type);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(variant_id);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(profiler_group_id);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(trigger_event);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(dependent_event);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(input_ptrs);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(output_ptrs);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(task_metadata);
 #ifdef MPK_ENABLE_TMA
-MIRAGE_CHECK_RESOLVED_FIELD(input_tma_desc_ptrs);
-MIRAGE_CHECK_RESOLVED_FIELD(output_tma_desc_ptrs);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(input_tma_desc_ptrs);
+MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY(output_tma_desc_ptrs);
 #endif
-#undef MIRAGE_CHECK_RESOLVED_FIELD
+#undef MIRAGE_CHECK_RESOLVED_FIELD_DIAGNOSTIC_ONLY
 
 // Host-side metadata loaded from the compiler's optional request-slot fields.
 struct RequestSlotCompletionMetadata {

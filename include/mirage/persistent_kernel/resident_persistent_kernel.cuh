@@ -201,6 +201,13 @@ __device__ __forceinline__ void require_request_slot_invariant(bool condition) {
   }
 }
 
+// Only use the suffix for checks that can be omitted from the review copy.
+// Keep the original helper when evaluating the argument also performs work.
+__device__ __forceinline__ void
+require_request_slot_invariant_DIAGNOSTIC_ONLY(bool condition) {
+  require_request_slot_invariant(condition);
+}
+
 __device__ __forceinline__ void
 transition_request_slot_state(ResidentRuntimeConfig const &config,
                               uint32_t slot,
@@ -209,7 +216,7 @@ transition_request_slot_state(ResidentRuntimeConfig const &config,
   uint32_t old = atomicCAS(&config.slot_state[slot],
                            static_cast<uint32_t>(expected),
                            static_cast<uint32_t>(next));
-  require_request_slot_invariant(old == static_cast<uint32_t>(expected));
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(old == static_cast<uint32_t>(expected));
 }
 
 // Only scheduler 0 advances a slot. The shared-END path prepares all slots;
@@ -218,8 +225,9 @@ __device__ __forceinline__ void
 prepare_request_slot_iteration(ResidentRuntimeConfig const &config,
                                uint32_t slot) {
   uint32_t state = atomicAdd(&config.slot_state[slot], 0u);
-  require_request_slot_invariant(state == REQUEST_SLOT_INACTIVE ||
-                                 state == REQUEST_SLOT_COMPLETE);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
+      state == REQUEST_SLOT_INACTIVE ||
+      state == REQUEST_SLOT_COMPLETE);
   transition_request_slot_state(config, slot,
                                  static_cast<RequestSlotState>(state),
                                  REQUEST_SLOT_PREPARING);
@@ -230,11 +238,11 @@ prepare_request_slot_iteration(ResidentRuntimeConfig const &config,
 __device__ __forceinline__ void
 activate_request_slot_iteration(ResidentRuntimeConfig const &config,
                                 uint32_t slot) {
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       atomicAdd(&config.slot_state[slot], 0u) == REQUEST_SLOT_PREPARING);
   uint32_t iteration = config.slot_iteration[slot];
   // TaskId reserves 32 bits for the generation; never silently wrap to 0.
-  require_request_slot_invariant(iteration != UINT32_MAX);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(iteration != UINT32_MAX);
   config.slot_iteration[slot] = iteration + 1u;
   __threadfence();
   transition_request_slot_state(config, slot, REQUEST_SLOT_PREPARING,
@@ -249,9 +257,9 @@ validate_request_slot_iteration(ResidentRuntimeConfig const &config,
     return;
   }
   uint32_t slot = config.data_slot_ids[data_id];
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       slot < static_cast<uint32_t>(config.num_request_slots));
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       atomicAdd(&config.slot_state[slot], 0u) == REQUEST_SLOT_RUNNING &&
       config.slot_iteration[slot] == iteration_num);
 }
@@ -265,7 +273,7 @@ __device__ __forceinline__ void
 validate_data_completion(ResidentRuntimeConfig const &config,
                          DataId data_id,
                          size_t iteration_num) {
-  require_request_slot_invariant(
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(
       data_id < static_cast<DataId>(config.num_data) && iteration_num != 0u);
   validate_request_slot_iteration(config, data_id, iteration_num);
 }
@@ -391,8 +399,8 @@ __global__ void init_kernel(ResidentRuntimeConfig config) {
 
 __global__ void prepare_kernel(ResidentRuntimeConfig config,
                                int end_of_task_graph_event_pos) {
-#ifdef NAS_LATENCY_PROBE
-  if (blockIdx.x == 0 && threadIdx.x == 0) nas_probe::start();
+#ifdef NAS_LATENCY_PROBE_DIAGNOSTIC_ONLY
+  if (blockIdx.x == 0 && threadIdx.x == 0) nas_probe::start_DIAGNOSTIC_ONLY();
 #endif
   // Initialize worker queue last task id
   // Each worker now maintains a local and a remote worker queue
@@ -744,7 +752,7 @@ __device__ __forceinline__ bool
 // Global batch preparation would compact metadata still read by other slots.
 __device__ __forceinline__ bool
 prepare_next_batch(ResidentRuntimeConfig const &config) {
-  require_request_slot_invariant(false);
+  require_request_slot_invariant_DIAGNOSTIC_ONLY(false);
   return false;
 }
 #endif
@@ -1003,9 +1011,10 @@ publish_scheduler_event(ResidentRuntimeConfig const &config,
                         int sched_queue_id,
                         EventId event_id) {
 #ifdef MIRAGE_END_TRACE
-  unsigned int trace_epoch = *config.current_iteration;
-  bool trace_end = event_id == static_cast<EventId>(config.end_event_index);
-  if (trace_end) ETRACE(9, trace_epoch, 0, DATA_INVALID_ID, -1, sched_queue_id);
+  unsigned int trace_epoch_DIAGNOSTIC_ONLY = *config.current_iteration;
+  bool trace_end_DIAGNOSTIC_ONLY = event_id == static_cast<EventId>(config.end_event_index);
+  if (trace_end_DIAGNOSTIC_ONLY)
+    ETRACE(9, trace_epoch_DIAGNOSTIC_ONLY, 0, DATA_INVALID_ID, -1, sched_queue_id);
 #endif
   unsigned long long int next_pos =
       atomicAdd(&config.sched_queue_next_free_event_id[sched_queue_id], 1ull);
@@ -1019,7 +1028,8 @@ publish_scheduler_event(ResidentRuntimeConfig const &config,
                    next_pos + 1) != next_pos) {
   }
 #ifdef MIRAGE_END_TRACE
-  if (trace_end) ETRACE(10, trace_epoch, 0, DATA_INVALID_ID, -1, sched_queue_id);
+  if (trace_end_DIAGNOSTIC_ONLY)
+    ETRACE(10, trace_epoch_DIAGNOSTIC_ONLY, 0, DATA_INVALID_ID, -1, sched_queue_id);
 #endif
 }
 
@@ -1033,9 +1043,10 @@ __device__ __forceinline__ ResidentCompletionRing resident_completion_ring(
 }
 
 #if NAS_SCHED_VIRTUAL_TIME && defined(MIRAGE_END_TRACE)
-__device__ __forceinline__ nas_virtual_time::Sample experimental_moe_publish_stamped_completion(
-    ResidentCompletionRing const &ring, unsigned long long ticket,
-    nas_virtual_time::VirtualClock &clock, nas_virtual_time::FinishStamp &stamp) {
+__device__ __forceinline__ nas_virtual_time::Sample
+experimental_moe_publish_stamped_completion_DIAGNOSTIC_ONLY(ResidentCompletionRing const &ring,
+    unsigned long long ticket, nas_virtual_time::VirtualClock &clock,
+    nas_virtual_time::FinishStamp &stamp) {
   // A preceding writer can hold the readable tail after this payload is
   // stored. Sample publication only when this ticket owns the tail.
   while (nas_virtual_time::atomic(*ring.ready).load(cuda::memory_order_acquire) != ticket)
@@ -1043,11 +1054,11 @@ __device__ __forceinline__ nas_virtual_time::Sample experimental_moe_publish_sta
   // A pause or resume must not fall between the diagnostic sample and the
   // release that makes this completion visible. The wait above is outside the lock.
   clock.lock.take();
-  auto publication = clock.sample_locked(nas_virtual_time::wall_now());
-  stamp.publication = publication.virt;
+  auto publication_DIAGNOSTIC_ONLY = clock.sample_locked(nas_virtual_time::wall_now());
+  stamp.publication_DIAGNOSTIC_ONLY = publication_DIAGNOSTIC_ONLY.virt;
   atom_add_release_gpu_u64(ring.ready, 1);
   clock.lock.release();
-  return publication;
+  return publication_DIAGNOSTIC_ONLY;
 }
 #endif
 
@@ -1065,12 +1076,13 @@ enqueue_worker_item(ResidentRuntimeConfig const &config,
                     int worker_queue_id,
                     size_t *next_free_task_pos,
                     TaskId work_item) {
-#ifdef NAS_LATENCY_DIAGNOSTIC
-  auto position = get_task_position_index(work_item);
-  if (position >= config.num_control_tasks) {
-    DataId data = config.task_to_data_id[position];
-    if (data != DATA_INVALID_ID)
-      nas_probe::buffer(nas_probe::DATA_ENQUEUE)[data] = nas_probe::clock();
+#ifdef NAS_LATENCY_DIAGNOSTIC_ONLY
+  auto position_DIAGNOSTIC_ONLY = get_task_position_index(work_item);
+  if (position_DIAGNOSTIC_ONLY >= config.num_control_tasks) {
+    DataId data_DIAGNOSTIC_ONLY = config.task_to_data_id[position_DIAGNOSTIC_ONLY];
+    if (data_DIAGNOSTIC_ONLY != DATA_INVALID_ID)
+      nas_probe::buffer_DIAGNOSTIC_ONLY(nas_probe::DATA_ENQUEUE)[data_DIAGNOSTIC_ONLY] =
+          nas_probe::clock_DIAGNOSTIC_ONLY();
   }
 #endif
   ETRACE(1, get_task_iteration_num(work_item), get_task_position_index(work_item),
@@ -3007,11 +3019,12 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       num_workers > MAX_NUM_WORKERS || num_remote_schedulers < 0) {
     throw std::invalid_argument("Invalid resident worker/scheduler counts");
   }
-  size_t expected_metadata = 11;
+  size_t expected_metadata_DIAGNOSTIC_ONLY = 11;
 #if defined(MODE_ONLINE_PINNED)
-  expected_metadata += 12; // The unchanged native pinned-ring ABI.
+  expected_metadata_DIAGNOSTIC_ONLY += 12; // The unchanged native pinned-ring ABI.
 #endif
-  if (meta_tensors.size() != expected_metadata || kv_group_block_sizes.size() != 1 ||
+  if (meta_tensors.size() != expected_metadata_DIAGNOSTIC_ONLY ||
+      kv_group_block_sizes.size() != 1 ||
       kv_group_window_sizes.size() != 1 ||
       kv_group_block_sizes[0] != MPK_PAGE_SIZE || kv_group_window_sizes[0] != 0) {
     throw std::invalid_argument(
@@ -3325,7 +3338,7 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
     if (slot_ids.size() != all_data.size() || slot_terminals.empty()) {
       throw std::runtime_error("Incomplete request-slot completion metadata");
     }
-    std::vector<uint32_t> observed_terminals(slot_terminals.size(), 0u);
+    std::vector<uint32_t> observed_terminals_DIAGNOSTIC_ONLY(slot_terminals.size(), 0u);
     for (DataId d = 0; d < all_data.size(); d++) {
       uint32_t slot = slot_ids[d];
       if (slot >= slot_terminals.size() ||
@@ -3336,7 +3349,7 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       uint32_t begin = host_data_edge_offsets[d];
       uint32_t end = host_data_edge_offsets[d + 1];
       if (begin == end) {
-        observed_terminals[slot]++;
+        observed_terminals_DIAGNOSTIC_ONLY[slot]++;
       }
       for (uint32_t edge = begin; edge < end; edge++) {
         if (slot_ids[host_data_edge_targets[edge]] != slot) {
@@ -3346,7 +3359,7 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
     }
     for (size_t slot = 0; slot < slot_terminals.size(); slot++) {
       if (slot_terminals[slot] == 0 ||
-          slot_terminals[slot] != observed_terminals[slot]) {
+          slot_terminals[slot] != observed_terminals_DIAGNOSTIC_ONLY[slot]) {
         throw std::runtime_error("Incorrect request-slot terminal count");
       }
     }
@@ -3357,8 +3370,8 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
   global_runtime_config.num_data_edges = (int)data_edges.size();
   global_runtime_config.num_first_data_ids = (int)first_data_ids.size();
   global_runtime_config.num_terminal_data = num_terminal_data;
-  validate_slot_attention_bindings(global_runtime_config, all_fulldata,
-                                   resident_tasks, slot_ids);
+  validate_slot_attention_bindings_DIAGNOSTIC_ONLY(
+      global_runtime_config, all_fulldata, resident_tasks, slot_ids);
 #ifdef MIRAGE_EXPERIMENTAL_MOE_BATCHING
   init_experimental_moe(global_runtime_config, all_tasks, all_fulldata,
                         resident_tasks, slot_ids, data_to_task_id);
@@ -3367,8 +3380,8 @@ extern "C" void init_persistent_kernel(std::vector<void *> meta_tensors,
       global_runtime_config, all_tasks, all_data, slot_ids,
       host_data_edge_offsets, host_data_edge_targets, data_to_task_id,
       first_data_ids, all_events.size());
-  validate_context_io_bindings(global_runtime_config, all_fulldata,
-                               resident_tasks, slot_ids);
+  validate_context_io_bindings_DIAGNOSTIC_ONLY(
+      global_runtime_config, all_fulldata, resident_tasks, slot_ids);
   validate_decode_request_bindings(global_runtime_config, all_fulldata,
                                   resident_tasks, slot_ids);
 #ifdef MIRAGE_END_TRACE

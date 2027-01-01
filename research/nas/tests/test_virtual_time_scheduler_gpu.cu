@@ -37,16 +37,16 @@
 #include <vector>
 
 using Word = unsigned long long;
-__device__ Word scripted_wall();
-__device__ void advance_idle(Word deadline);
-__device__ void wait_for_writer();
-__device__ Word *trace_buffer;
-__device__ Word decision_delay;
-#define END_TRACE_BUFFER_ADDRESS trace_buffer
-#define NAS_SCHED_DECISION_DELAY_NS decision_delay
-#define NAS_VIRTUAL_TIME_WALL_NOW() scripted_wall()
-#define NAS_SCHED_IDLE_PROBE() advance_idle(next_bin_deadline)
-#define NAS_VIRTUAL_TIME_WAIT_FOR_PUBLICATION() wait_for_writer()
+__device__ Word scripted_wall_TEST_ONLY();
+__device__ void advance_idle_TEST_ONLY(Word deadline);
+__device__ void wait_for_writer_TEST_ONLY();
+__device__ Word *trace_buffer_TEST_ONLY;
+__device__ Word decision_delay_TEST_ONLY;
+#define END_TRACE_BUFFER_ADDRESS trace_buffer_TEST_ONLY
+#define NAS_SCHED_DECISION_DELAY_NS_TEST_ONLY decision_delay_TEST_ONLY
+#define NAS_VIRTUAL_TIME_WALL_NOW_TEST_ONLY() scripted_wall_TEST_ONLY()
+#define NAS_SCHED_IDLE_PROBE_TEST_ONLY() advance_idle_TEST_ONLY(next_bin_deadline)
+#define NAS_VIRTUAL_TIME_WAIT_FOR_PUBLICATION_TEST_ONLY() wait_for_writer_TEST_ONLY()
 #include "resident_persistent_kernel.cuh"
 #include "virtual_time_replay.h"
 
@@ -116,7 +116,7 @@ __device__ void wait(unsigned &flag) {
 // Model idle running time in exact event-sized steps. Inside a real scheduler
 // pause the raw clock advances by actual GPU wall time, including the requested
 // decision delay and ring waits. Only the controller changes the raw clock.
-__device__ Word scripted_wall() {
+__device__ Word scripted_wall_TEST_ONLY() {
   auto &f = *fixture;
   auto &d = f.driver;
   Word raw = vt::atomic(d.raw).load(cuda::memory_order_acquire);
@@ -131,7 +131,7 @@ __device__ Word scripted_wall() {
   return now;
 }
 
-__device__ void wait_for_writer() {
+__device__ void wait_for_writer_TEST_ONLY() {
   auto &f = *fixture;
   auto &d = f.driver;
   assert(d.scenario == BeforeReserve || d.scenario == BeforeReady);
@@ -172,7 +172,7 @@ __device__ Word settle_workers(Fixture &f, Word now) {
   return next;
 }
 
-__device__ void advance_idle(Word deadline) {
+__device__ void advance_idle_TEST_ONLY(Word deadline) {
   auto &f = *fixture;
   auto &d = f.driver;
   auto from = f.state.virtual_clock.read();
@@ -220,15 +220,15 @@ __device__ void scripted_worker(Fixture &f, unsigned worker) {
       auto &entry = d.work[seq];
       entry.index = experimental_moe_batch_index(item);
       auto &stamp = f.state.finish_stamps[entry.index];
-      assert(stamp.read() == vt::unknown && stamp.worker == worker);
+      assert(stamp.read() == vt::unknown && stamp.worker_DIAGNOSTIC_ONLY == worker);
       Word service = batch.op_id == cpu::Upstream ? d.upstream_service : us(12);
       Word target = entry.target = start.virt + service;
       bool unknown_at_cutoff = d.scenario == Unknown && batch.op_id == cpu::Upstream;
       if (unknown_at_cutoff) { signal(entry.started); wait(d.release_unknown); }
       // The fixed-service source is the only substitute for measured compute.
       stamp.lock.take();
-      stamp.start = start.virt;
-      stamp.service = service;
+      stamp.start_DIAGNOSTIC_ONLY = start.virt;
+      stamp.service_DIAGNOSTIC_ONLY = service;
       stamp.target = target;
       stamp.lock.release();
       if (!unknown_at_cutoff) signal(entry.started);
@@ -239,7 +239,8 @@ __device__ void scripted_worker(Fixture &f, unsigned worker) {
       auto ring = resident_completion_ring(f.cfg, 0);
       Word ticket = ring.reserve_and_write(item);
       if (d.scenario == BeforeReady && seq == 1) { signal(d.held); wait(d.release_writer); }
-      experimental_moe_publish_stamped_completion(ring, ticket, f.state.virtual_clock, stamp);
+      experimental_moe_publish_stamped_completion_DIAGNOSTIC_ONLY(
+          ring, ticket, f.state.virtual_clock, stamp);
       signal(entry.published);  // Separate test-owned history, safe after descriptor release.
     }
     __syncthreads();
@@ -490,7 +491,7 @@ int main() {
   new (f) Fixture{};
   CUDA(cudaMemcpyToSymbol(fixture, &f, sizeof(f)));
   Word *trace = f->trace;
-  CUDA(cudaMemcpyToSymbol(trace_buffer, &trace, sizeof(trace)));
+  CUDA(cudaMemcpyToSymbol(trace_buffer_TEST_ONLY, &trace, sizeof(trace)));
   std::printf("GPU %s; real offline scheduler, two fixed-service workers, pool=%u\n", gpu.name, NAS_MOE_POOL);
   for (auto scenario : {Visible, BeforeReserve, BeforeReady, Future, Unknown, Late, Reverse, Unequal, Pool, Lone}) {
     auto e = example(scenario);
@@ -499,7 +500,7 @@ int main() {
     oracle.run(e.rows);  // The same zero-delay CPU trace is required at every GPU delay.
     for (unsigned cost : {0u, 20u, 200u}) {
       Word delay = us(cost);
-      CUDA(cudaMemcpyToSymbol(decision_delay, &delay, sizeof(delay)));
+      CUDA(cudaMemcpyToSymbol(decision_delay_TEST_ONLY, &delay, sizeof(delay)));
       for (unsigned trial = 0; trial < 2; ++trial) {
         f->driver = {};
         f->driver.scenario = scenario;

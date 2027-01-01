@@ -13,6 +13,8 @@ small programs that previously lived beside isolated `checkout/` copies:
   intermediate validation, and the earlier HF-prefix demos.
 - `measurement`: matched whole-model timing and optional device diagnostics.
 - `tests`: standalone selector/FIFO replay and its independent reference.
+- [Instrumentation consolidation plan](notes/instrumentation_consolidation_plan.md) covers
+  diagnostic counters, traces, and test hooks for Patch 3C.
 - `archive`: original DeltaAI launch commands retained for provenance.
 - `notes/nas_prefill_optimization_notes.md`: optimization proposals, review
   updates for the FIFO implementation, and measured priorities. Historical
@@ -34,9 +36,10 @@ python3 research/nas/tests/run_checks.py
 All four cache/check combinations and the compact-record variant run at
 P=1/R=1 and P=4/R=8; their selection digests must match. The tests include
 partial drains, reuse, reset, and distinct per-operation thresholds/timeouts.
-The runner also executes the measurement accounting and packed-loader checks
-(the latter use small CPU tensors, PyTorch, and safetensors). To compile the
-small GPU replay with NVCC, without launching a GPU workload:
+The runner also checks single-expert selection, descriptor traces, measurement
+accounting, and packed loading. The loader tests use small CPU tensors,
+PyTorch, and safetensors. To compile the small GPU replay with NVCC without
+launching a GPU workload, run the following command.
 
 ```bash
 python3 research/nas/tests/run_checks.py --compile-gpu
@@ -99,7 +102,7 @@ The launcher requests one GPU for 35 minutes, with 16 workers and one scheduler.
 Each decision drains the published completion prefix and reserves all eligible
 batches that fit before publishing them to workers. The workload uses 16 slots,
 64 prompts, 48 layers, top-8, chunk capacity 4, B=8, T=100 us, batch capacity 16,
-and descriptor pool 16. Dense batching and companion policies remain off.
+and descriptor pool 16. Dense batching stays off. Each MoE batch uses one expert.
 One checkpoint load is shared across the selected variants. Scheduler probes
 are separate from uninstrumented throughput controls and can change batching.
 
